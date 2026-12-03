@@ -907,50 +907,7 @@ namespace level2
         }
     }
 
-    // Argument validation table: `call` is invoked with the valid arguments `a...`, one
-    // of which is replaced per check, e.g. `bad.check<M>(-1, rocsparse_status_invalid_size)`.
-    // The position is a name from a local enum.
-    template <typename F, typename... A>
-    class arg_checker
-    {
-        F                m_call;
-        std::tuple<A...> m_good;
-
-    public:
-        arg_checker(F call, A... good)
-            : m_call(call)
-            , m_good(good...)
-        {
-        }
-
-        template <size_t I, typename V>
-        void check(V bad, rocsparse_status want) const
-        {
-            auto args         = m_good;
-            std::get<I>(args) = bad;
-            EXPECT_EQ(std::apply(m_call, args), want) << "invalid argument #" << I;
-        }
-
-        // A rejected value: the library reports it as an invalid value or an invalid size.
-        template <size_t I, typename V>
-        void check_invalid(V bad) const
-        {
-            auto args         = m_good;
-            std::get<I>(args) = bad;
-            const auto status = std::apply(m_call, args);
-            EXPECT_TRUE(status == rocsparse_status_invalid_value
-                        || status == rocsparse_status_invalid_size)
-                << "invalid argument #" << I << ", status " << status;
-        }
-
-        // For argument errors whose status code is not documented: any failure will do.
-        template <size_t I, typename V>
-        void check_fails(V bad) const
-        {
-            auto args         = m_good;
-            std::get<I>(args) = bad;
-            EXPECT_NE(std::apply(m_call, args), rocsparse_status_success)
-                << "invalid argument #" << I;
-        }
-    };
+    // Argument validation table, e.g. `bad.check<M>(-1, rocsparse_status_invalid_size)`:
+    // see unit_test_utils.hpp.
+    using rocsparse_ut::arg_checker;
 } // namespace level2

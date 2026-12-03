@@ -26,10 +26,17 @@
 #ifndef ROCSPARSE_HOST_HPP
 #define ROCSPARSE_HOST_HPP
 
-#include "rocsparse_test.hpp"
+// Host reference implementations, on raw pointers and std::vector. This header
+// depends on the public rocSPARSE types only: no Arguments, no host/device
+// matrix wrappers, no GoogleTest. The plain GoogleTest tests and the benchmarks
+// built on clients/kit include it for the reference alone.
+#include "rocsparse.h"
 
 #include <hip/hip_runtime_api.h>
+
+#include <cstdint>
 #include <limits>
+#include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>

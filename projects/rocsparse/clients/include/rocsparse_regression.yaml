@@ -60,28 +60,8 @@ Tests:
 # There is no special hardware requirements. It uses LDS and atomicAdd(fp32/64) #
 # in some rare cases. Atomics are agent wide.                                   #
 #################################################################################
-- name: level2_spmv_csr_real
-  category: pre_checkin
-  function: spmv_csr
-  indextype: *i32i32_i64i32_i64i64
-  precision: *single_double_precisions
-  <<: *common
-  transA: [rocsparse_operation_none, rocsparse_operation_transpose]
-  alpha_beta: *alpha_beta
-  spmv_alg: [rocsparse_spmv_alg_csr_adaptive, rocsparse_spmv_alg_csr_rowsplit]
-  filename: [nos4]
-
-- name: level2_spmv_csr_complex
-  category: pre_checkin
-  function: spmv_csr
-  indextype: *i32i32_i64i32_i64i64
-  precision: *single_double_precisions_complex
-  <<: *common
-  transA: [rocsparse_operation_none, rocsparse_operation_conjugate_transpose]
-  alpha_beta: *alpha_beta
-  spmv_alg: [rocsparse_spmv_alg_csr_rowsplit, rocsparse_spmv_alg_csr_lrb]
-  filename: [Chevron2]
-
+# rocsparse_spmv itself is a plain GoogleTest suite. Its cases for a run with
+# this file are regression_cases() in clients/tests/test_spmv_csr.cpp.
 - name: level2_v2_spmv_csr_real
   category: pre_checkin
   function: v2_spmv_csr

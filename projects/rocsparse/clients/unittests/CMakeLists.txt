@@ -96,6 +96,7 @@ target_link_libraries(rocsparse-unit-test PRIVATE
   GTest::gtest
   roc::rocsparse
   hip::host
+  rocsparse-clients-kit
 )
 
 apply_omp_settings(rocsparse-unit-test)
@@ -512,7 +513,7 @@ set(ROCSPARSE_UNIT_TEST_PRIMITIVE_SOURCES
 # area only adds files and never edits this CMakeLists.txt. A missing area file
 # is skipped (OPTIONAL), so every area can be taken on its own. This must stay
 # after rocsparse-unit-test is created and before rocsparse-unit-test-device is.
-foreach(_unit_test_area level2 conv precond extra host)
+foreach(_unit_test_area level2 conv precond extra host kit)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/unit_tests_${_unit_test_area}.cmake OPTIONAL)
 endforeach()
 
@@ -555,6 +556,7 @@ target_link_libraries(rocsparse-unit-test-device PRIVATE
   roc::rocprim
   hip::host
   hip::device
+  rocsparse-clients-kit
 )
 
 # rocsparse_blas_rocblas.cpp is compiled into this target (see

@@ -28,6 +28,10 @@
 
 #include "rocsparse_host.hpp"
 #include "rocsparse_random.hpp"
+// rocsparse_host.hpp used to include this header. It no longer does, so that
+// the host references can be used without the YAML test framework; the users of
+// the initialization routines still rely on it.
+#include "rocsparse_test.hpp"
 
 #include <fstream>
 

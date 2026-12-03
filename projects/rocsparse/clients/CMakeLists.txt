@@ -161,6 +161,12 @@ if(BUILD_CLIENTS_SAMPLES)
   add_subdirectory(samples)
 endif()
 
+# Standard C++ and HIP helpers shared by the plain GoogleTest integration tests,
+# the unit tests and the benchmarks. Must come before the directories that use it.
+if(BUILD_CLIENTS_TESTS OR BUILD_CLIENTS_BENCHMARKS)
+  add_subdirectory(kit)
+endif()
+
 if(BUILD_CLIENTS_BENCHMARKS)
   add_subdirectory(benchmarks)
 endif()

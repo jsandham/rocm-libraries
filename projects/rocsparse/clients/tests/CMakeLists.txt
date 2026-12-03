@@ -154,7 +154,6 @@ set(ROCSPARSE_TEST_SOURCES
   test_spmv_bsr.cpp
   test_spmv_coo.cpp
   test_spmv_coo_aos.cpp
-  test_spmv_csr.cpp
   test_spmv_csc.cpp
   test_spmv_ell.cpp
   test_v2_spmv_bsr.cpp
@@ -342,7 +341,6 @@ set(ROCSPARSE_CLIENTS_TESTINGS
 ../testings/testing_spmv_coo.cpp
 ../testings/testing_spmv_coo_aos.cpp
 ../testings/testing_spmv_bsr.cpp
-../testings/testing_spmv_csr.cpp
 ../testings/testing_spmv_csc.cpp
 ../testings/testing_spmv_ell.cpp
 ../testings/testing_v2_spmv_coo.cpp
@@ -496,10 +494,20 @@ if(BUILD_ROCSPARSE_DEBUGGING)
     )
 endif()
 
+# Plain GoogleTest integration tests: the parameters, the generated matrices
+# and the test body are all in the .cpp file, built on clients/kit. They have no
+# test_<routine>.yaml and no testings/testing_<routine>.cpp, and they are kept
+# out of ROCSPARSE_TEST_SOURCES because that list also names the YAML files the
+# test data is generated from (see ROCSPARSE_TEST_YAMLS below).
+set(ROCSPARSE_TEST_PLAIN_SOURCES
+  rocsparse_test_plain.cpp
+  test_spmv_csr.cpp
+)
+
 if (BUILD_CLIENTS_ONLY)
-  add_executable(rocsparse-test rocsparse_test_main.cpp ${ROCSPARSE_TEST_SOURCES} ${ROCSPARSE_CLIENTS_COMMON} ${ROCSPARSE_CLIENTS_TESTINGS})
+  add_executable(rocsparse-test rocsparse_test_main.cpp ${ROCSPARSE_TEST_SOURCES} ${ROCSPARSE_TEST_PLAIN_SOURCES} ${ROCSPARSE_CLIENTS_COMMON} ${ROCSPARSE_CLIENTS_TESTINGS})
 else()
-  add_executable(rocsparse-test rocsparse_test_main.cpp test_atomic_add.cpp test_bfloat16.cpp test_complex_types.cpp test_auxiliary.cpp ${ROCSPARSE_TEST_SOURCES} ${ROCSPARSE_CLIENTS_COMMON} ${ROCSPARSE_CLIENTS_TESTINGS})
+  add_executable(rocsparse-test rocsparse_test_main.cpp test_atomic_add.cpp test_bfloat16.cpp test_complex_types.cpp test_auxiliary.cpp ${ROCSPARSE_TEST_SOURCES} ${ROCSPARSE_TEST_PLAIN_SOURCES} ${ROCSPARSE_CLIENTS_COMMON} ${ROCSPARSE_CLIENTS_TESTINGS})
 endif()
 
 # Set GOOGLE_TEST definition
@@ -524,7 +532,7 @@ endif()
 apply_omp_settings(rocsparse-test)
 
 # Target link libraries
-target_link_libraries(rocsparse-test PRIVATE GTest::gtest roc::rocsparse hip::host hip::device ${ROCSPARSE_CLIENT_LIBS})
+target_link_libraries(rocsparse-test PRIVATE GTest::gtest roc::rocsparse hip::host hip::device rocsparse-clients-kit ${ROCSPARSE_CLIENT_LIBS})
 
 if (NOT WIN32)
   if (BUILD_WITH_ROCTX)

@@ -250,7 +250,8 @@ Tests:
     - spmv_coo: *level2_shared
     - spmv_coo_aos: *level2_shared
     - spmv_csc: *level2_shared_mixed_index
-    - spmv_csr: *level2_shared_mixed_index
+    # spmv_csr is a plain GoogleTest suite. Its cases for a run with this file
+    # are smoke_cases() in clients/tests/test_spmv_csr.cpp.
     - spmv_ell: *level2_shared
     - spmv_sell: *level2_shared
     - spsv_csr: *level2_shared_mixed_index

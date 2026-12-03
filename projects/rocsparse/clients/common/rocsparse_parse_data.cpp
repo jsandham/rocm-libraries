@@ -402,7 +402,10 @@ bool rocsparse_parse_data(int& argc, char** argv, const std::string& default_fil
         filename = default_file;
 
     if(yaml)
+    {
+        RocSPARSE_TestData::set_yaml_file(filename);
         filename = rocsparse_parse_yaml(filename, include_path);
+    }
 
     if(filename != "")
     {

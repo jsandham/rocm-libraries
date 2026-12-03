@@ -208,6 +208,7 @@ constexpr const char* rocsparse_routine::to_string() const
 #include "testing_sctr.hpp"
 
 // Level2
+#include "bench_spmv_csr.hpp"
 #include "testing_bsrmv.hpp"
 #include "testing_bsrsv.hpp"
 #include "testing_bsrxmv.hpp"
@@ -224,7 +225,6 @@ constexpr const char* rocsparse_routine::to_string() const
 #include "testing_spmv_coo.hpp"
 #include "testing_spmv_coo_aos.hpp"
 #include "testing_spmv_csc.hpp"
-#include "testing_spmv_csr.hpp"
 #include "testing_spmv_ell.hpp"
 #include "testing_spsv_coo.hpp"
 #include "testing_spsv_csc.hpp"
@@ -565,8 +565,8 @@ rocsparse_status rocsparse_routine::dispatch_call(const Arguments& arg)
         DEFINE_CASE_IJT_X(csrgemm, testing_spgemm_csr);
         DEFINE_CASE_IJT_X(csrgemm_reuse, testing_spgemm_reuse_csr);
         DEFINE_CASE_IJAXYT_X(bsrmv, testing_spmv_bsr);
-        DEFINE_CASE_IJAXYT_X(csrmv, testing_spmv_csr);
-        DEFINE_CASE_IJAXYT_X(csrmv_analysis, testing_spmv_csr_analysis);
+        DEFINE_CASE_IJT_X(csrmv, bench_spmv_csr);
+        DEFINE_CASE_IJT_X(csrmv_analysis, bench_spmv_csr_analysis);
         DEFINE_CASE_T(csrmv_managed);
         DEFINE_CASE_IJABCT_X(bsrmm, testing_spmm_bsr);
         DEFINE_CASE_IJAXYT_X(cscmv, testing_spmv_csc);

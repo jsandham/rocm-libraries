@@ -140,6 +140,15 @@ naturally expressed through its YAML pipeline rather than as standalone units:
   implementation (`clients/testings/testing_<routine>.cpp`) exercised through YAML
   `function: <routine>_bad_arg` entries. These validate null-pointer handling, invalid sizes,
   unsupported types, and status-code propagation, and do not require a kernel launch.
+  A routine whose integration test is a [plain GoogleTest suite](#plain-googletest-suites) has no
+  `_bad_arg` function: its argument checks are a unit test in `rocsparse-unit-test-device`
+  (`clients/unittests/unit_test_bad_arg_<routine>.cpp`). `rocsparse_spmv` is the first one
+  (`unit_test_bad_arg_spmv.cpp`, `--gtest_filter='csr/BadArgSpmv.*'`). The unit test checks the
+  returned status. It does not check which argument the library names as the reason, which
+  `auto_testing_bad_arg.hpp` does in `rocsparse-test` (`rocsparse_argdescr_get_index` /
+  `_get_name`): `rocsparse-unit-test-device` compiles `rocsparse_debug.cpp` and
+  `rocsparse_argdescr.cpp` in, so a test there switches and reads its own copy of that state, not
+  the one `librocsparse` writes to.
 * **Auxiliary API tests:** `clients/tests/test_auxiliary.cpp` (`TEST(auxiliary_pre_checkin, ...)`)
   covers handle create/destroy and descriptor management directly.
 
@@ -188,7 +197,8 @@ Integration tests are the bulk of rocSPARSE testing: roughly **150+ routines**, 
 parameterized/typed GoogleTest suite driven by YAML. Cases are typed via
 `clients/tests/rocsparse_test_config.hpp` (real/complex, mixed index types) and parameterized with
 `TEST_P` + `INSTANTIATE_TEST_CATEGORIES`, so a new data type or index combination inherits the
-standard case matrix rather than requiring hand-written variants.
+standard case matrix rather than requiring hand-written variants. CSR SpMV is the exception: it is
+the first routine tested by a [plain GoogleTest suite](#plain-googletest-suites), with no YAML.
 
 **Runtime tiers (YAML `category:` field → GTest suite prefix):**
 
@@ -222,19 +232,57 @@ cuSPARSE or SciPy) at any tier. A host implementation can be wrong in the same w
 kernel, so host/device agreement does not by itself establish numerical correctness. Closing this
 gap needs an external reference wired into the YAML pipeline or a dedicated comparison suite.
 
-**Test data / matrices:** functional suites read `.csr` matrices converted from **24 SuiteSparse**
+**Test data / matrices:** the YAML-driven suites read `.csr` matrices converted from **24 SuiteSparse**
 matrices (e.g. `nos1`–`nos7`, `amazon0312`, `webbase-1M`), MD5-verified and converted by
 `cmake/ClientMatrices.cmake`. The `.tar.gz` archives are stored with DVC in `clients/matrices/`
 (remote `sparse-matrices`; run `dvc pull -R projects/rocsparse/clients/matrices` from the repository
 root). Only with
 `ALLOW_FETCH_DEPS=ON` are missing archives downloaded from SuiteSparse (mirror overridable via
 `ROCSPARSE_TEST_MIRROR`). The runtime matrix
-directory is set with `--matrices-dir` or `ROCSPARSE_CLIENTS_MATRICES_DIR`.
+directory is set with `--matrices-dir` or `ROCSPARSE_CLIENTS_MATRICES_DIR`. The
+[plain GoogleTest suites](#plain-googletest-suites) generate every matrix and need none of this.
 
 **What requires GPU hardware:** all numerical-correctness and conversion cases.
 
 **What runs without
 a compute kernel:** `*bad_arg*` and auxiliary API cases.
+
+#### Plain GoogleTest suites
+
+The YAML pipeline is being replaced, one routine at a time, by test files that are ordinary
+GoogleTest code. CSR SpMV (`rocsparse_spmv` with a CSR matrix) is the pilot:
+`clients/tests/test_spmv_csr.cpp` is the whole test. It has no `test_<routine>.yaml`, no entry in
+`rocsparse_test.data`, no `clients/testings/testing_<routine>.cpp`, and it reads no matrix file.
+
+| What | Where |
+|---|---|
+| Test body, parameter tables, tiers | `clients/tests/test_<routine>.cpp`, listed in `ROCSPARSE_TEST_PLAIN_SOURCES` in `clients/tests/CMakeLists.txt` |
+| Shared helpers (`rocsparse_kit`) | `clients/kit/`: `std::vector`-based matrices (`sparse_types.hpp`), `device_buffer` (`hipMalloc` / `hipMemcpy` / `hipFree`), RAII handle and descriptors (`handles.hpp`), comparison (`compare.hpp`), type dispatch, and `cross()` / `axis()` to build case tables (`cases.hpp`) |
+| Matrices | `clients/kit/matrix_generators.hpp` (dense, diagonals, banded, Laplace stencils, random with uniform, heavy-tailed, scattered or clustered rows, plus modifiers such as `symmetric()`, `lower()`, `unsorted()`, `one_based()`), and `clients/kit/matrix_presets.hpp` (`like_<name>()`: a generated matrix with the size and row-length profile of a SuiteSparse matrix the YAML suite used) |
+| Tests of the helpers and generators | `clients/unittests/unit_test_kit_*.cpp`, in the CPU-only `rocsparse-unit-test` |
+| Bad-argument checks | `clients/unittests/unit_test_bad_arg_<routine>.cpp`, in `rocsparse-unit-test-device` |
+| Benchmark of the routine | `clients/benchmarks/bench_<routine>.cpp`, built on the same helpers; command line and output are unchanged |
+
+**Names and tiers** are those of the YAML suite: `<tier>/<routine>.<test>/<parameters>`, with the
+tiers `quick`, `pre_checkin` and `nightly` as `INSTANTIATE_TEST_SUITE_P` prefixes, so the
+`--gtest_filter` patterns, the CTest categories and the time budgets above apply unchanged
+(`./rocsparse-test --gtest_filter='quick/spmv_csr.*'`).
+
+**Under `--yaml <file>`** a plain suite has no YAML entry to select it. Each table of cases is
+therefore wrapped (`clients/tests/rocsparse_test_plain.hpp`): `tier(cases)` registers the cases in a
+run without `--yaml` only, and `yaml_tier("rocsparse_smoke.yaml", cases)` in a run with that file
+only. `test_spmv_csr.cpp` has one table for each of `rocsparse_smoke.yaml`,
+`rocsparse_extended.yaml` and `rocsparse_regression.yaml`, holding what the file used to list for
+the routine, and all three are also part of `pre_checkin`. A table that does not apply is not
+registered, so it is neither run nor reported as skipped: the smoke run that TheRock executes does
+not grow when a routine moves to a plain suite.
+
+**Adding a case:** add a row to the table of the right tier, or one more value to an `axis()` of an
+existing group. A case is a plain struct; the groups are small `cross()` products, so one group
+varies the algorithm and another the scalars, instead of one product of everything.
+
+**Adding a matrix:** use a generator. If the case needs a structure that no generator produces, add
+the generator (and its test in `unit_test_kit_generators.cpp`) instead of a matrix file.
 
 **Managed-memory (HMM) coverage:** on gfx90a/gfx942 the legacy Jenkins lane executes the entire
 pre-checkin filter twice — once with `HSA_XNACK=0` and once with `HSA_XNACK=1` — to cover managed
@@ -539,8 +587,9 @@ device configurations are not ASAN-covered.
 | New host-pure utility or internal building block (no GPU) | A unit test in `clients/unittests/` built into `rocsparse-unit-test`; compile the internal `.cpp` under test directly into the binary |
 | New internal kernel/primitive / info struct to test in isolation | A unit test built into `rocsparse-unit-test-device` (runs on GPU via the serializer) |
 | New public C-API host-path coverage that needs a device but not a YAML matrix | A unit test in `rocsparse-unit-test-device` that links `roc::rocsparse` (no compile-in TU) |
-| New argument/format validation or status-code path | A `testing_<routine>_bad_arg` case (host-side, no kernel) |
-| New or changed on-device routine behavior | A YAML case in `test_<routine>.yaml` at the appropriate tier, validated against the host reference |
+| New argument/format validation or status-code path | A `testing_<routine>_bad_arg` case (host-side, no kernel); for a routine with a plain suite, a check in `clients/unittests/unit_test_bad_arg_<routine>.cpp` |
+| New or changed on-device routine behavior | A YAML case in `test_<routine>.yaml` at the appropriate tier, validated against the host reference; for a routine with a plain suite (CSR SpMV), a row in the tier's table in `clients/tests/test_<routine>.cpp` |
+| New matrix structure to test against | A generator in `clients/kit/matrix_generators.hpp` with its test in `unit_test_kit_generators.cpp`, not a matrix file |
 | New data type or index type | Extend the typed config (`rocsparse_test_config*`); the parameterized suite picks up the combinations |
 | Bug fix | A regression case that fails before the fix; if it exposes a still-open defect, tag `category: known_bug` with a tracking issue |
 | Performance-sensitive change | Run `rocsparse-bench` before/after and compare with `scripts/rocsparse-bench-regression.py`; include the delta in the PR |

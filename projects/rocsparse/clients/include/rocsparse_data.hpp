@@ -54,6 +54,13 @@ class RocSPARSE_TestData
         return active;
     }
 
+    // The file given to --yaml (or --data), as it was written on the command line
+    static auto& yaml_file()
+    {
+        static std::string file;
+        return file;
+    }
+
     // filter iterator
     class iterator : public std::istream_iterator<Arguments>
     {
@@ -117,6 +124,17 @@ public:
     static bool is_yaml_filter_active()
     {
         return yaml_filter_active();
+    }
+
+    static void set_yaml_file(std::string file)
+    {
+        yaml_file() = std::move(file);
+    }
+
+    // Empty unless is_yaml_filter_active()
+    static const std::string& get_yaml_file()
+    {
+        return yaml_file();
     }
 
     // begin() iterator which accepts an optional filter.

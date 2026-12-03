@@ -33,17 +33,23 @@
 #pragma once
 
 #include "../include/rocsparse_clients_log.hpp"
+#include "../kit/device_buffer.hpp"
 #include "rocsparse.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <hip/hip_runtime.h>
+#include <initializer_list>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <process.h>
@@ -55,18 +61,7 @@
 // names the failing call.
 inline void unit_test_throw_hip_error(const char* call, hipError_t status)
 {
-    if(status == hipSuccess)
-    {
-        return;
-    }
-
-    // Consume the error so that it is not reported again by the next test.
-    (void)hipGetLastError();
-
-    std::ostringstream message;
-    message << call << " failed: " << hipGetErrorString(status) << " (" << static_cast<int>(status)
-            << ")";
-    throw std::runtime_error(message.str());
+    rocsparse_kit::throw_on_hip_error(call, status);
 }
 
 inline void unit_test_throw_rocsparse_error(const char* call, rocsparse_status status)
@@ -173,66 +168,18 @@ namespace rocsparse_ut
     }
 
     // ----- tiny device buffer RAII ------------------------------------------
+    // The buffer and the readback helpers are shared with the plain GoogleTest
+    // integration tests and the benchmarks: see clients/kit/device_buffer.hpp.
     // Both constructors throw std::runtime_error if hipMalloc or hipMemcpy fails,
     // so ptr is null only for an empty buffer.
     template <typename T>
-    struct device_vector
-    {
-        T*     ptr = nullptr;
-        size_t n   = 0;
-
-        device_vector() = default;
-        explicit device_vector(const std::vector<T>& host)
-        {
-            n = host.size();
-            unit_test_throw_hip_error("hipMalloc", hipMalloc(&ptr, n * sizeof(T)));
-            const hipError_t copy_status
-                = hipMemcpy(ptr, host.data(), n * sizeof(T), hipMemcpyHostToDevice);
-            if(copy_status != hipSuccess)
-            {
-                rocsparse_clients_log_hip_error("hipFree", hipFree(ptr));
-                unit_test_throw_hip_error("hipMemcpy", copy_status);
-            }
-        }
-        explicit device_vector(size_t count)
-            : n(count)
-        {
-            unit_test_throw_hip_error("hipMalloc", hipMalloc(&ptr, n * sizeof(T)));
-        }
-        device_vector(const device_vector&) = delete;
-        device_vector& operator=(const device_vector&) = delete;
-        ~device_vector()
-        {
-            if(ptr)
-                rocsparse_clients_log_hip_error("hipFree", hipFree(ptr));
-        }
-        operator T*() const
-        {
-            return ptr;
-        }
-    };
+    using device_vector = rocsparse_kit::device_buffer<T>;
 
     // ----- device -> host readback ------------------------------------------
-    // Copies `count` elements from a device pointer into a host vector so tests
-    // can assert on the *numerical output* of a routine (not just its status).
-    template <typename T>
-    std::vector<T> to_host(const T* device_ptr, size_t count)
-    {
-        std::vector<T> host(count);
-        if(count > 0 && device_ptr != nullptr)
-        {
-            unit_test_throw_hip_error(
-                "hipMemcpy",
-                hipMemcpy(host.data(), device_ptr, count * sizeof(T), hipMemcpyDeviceToHost));
-        }
-        return host;
-    }
-
-    template <typename T>
-    std::vector<T> to_host(const device_vector<T>& d)
-    {
-        return to_host<T>(d.ptr, d.n);
-    }
+    // to_host(device_ptr, count) and to_host(device_vector) copy device data
+    // into a host vector so tests can assert on the *numerical output* of a
+    // routine (not just its status).
+    using rocsparse_kit::to_host;
 
     // ----- fixture owning a handle ------------------------------------------
     class HandleTest : public ::testing::Test
@@ -390,6 +337,174 @@ namespace rocsparse_ut
         return hipErrorInvalidValue;
     }
 #endif // __HIPCC__
+
+    // ========================================================================
+    // Argument validation
+    // ========================================================================
+    //
+    // The value that makes an argument of type T invalid, and the status the
+    // library answers with:
+    //
+    //   rocsparse_handle        nullptr   rocsparse_status_invalid_handle
+    //   any other pointer       nullptr   rocsparse_status_invalid_pointer
+    //   int32_t, int64_t        -1        rocsparse_status_invalid_size
+    //   any enumeration         (T)-1     rocsparse_status_invalid_value
+    //
+    // Every other type (size_t, bool, scalars passed by value) has no value that
+    // is invalid on its own; `exists` is false and arg_checker::sweep() leaves
+    // such an argument alone.
+    template <typename T, typename = void>
+    struct invalid_argument
+    {
+        static constexpr bool exists = false;
+    };
+
+    template <typename T>
+    struct invalid_argument<T, std::enable_if_t<std::is_pointer<T>::value>>
+    {
+        static constexpr bool exists = true;
+        static T              value()
+        {
+            return nullptr;
+        }
+        static rocsparse_status status()
+        {
+            return std::is_same<T, rocsparse_handle>::value ? rocsparse_status_invalid_handle
+                                                            : rocsparse_status_invalid_pointer;
+        }
+    };
+
+    template <typename T>
+    struct invalid_argument<
+        T,
+        std::enable_if_t<std::is_same<T, int32_t>::value || std::is_same<T, int64_t>::value>>
+    {
+        static constexpr bool exists = true;
+        static T              value()
+        {
+            return static_cast<T>(-1);
+        }
+        static rocsparse_status status()
+        {
+            return rocsparse_status_invalid_size;
+        }
+    };
+
+    template <typename T>
+    struct invalid_argument<T, std::enable_if_t<std::is_enum<T>::value>>
+    {
+        static constexpr bool exists = true;
+        static T              value()
+        {
+            // No enumeration of the C API has an enumerator equal to -1. The
+            // value goes through the underlying type, which every C API
+            // enumeration can hold: the library validates it as an integer.
+            return static_cast<T>(static_cast<std::underlying_type_t<T>>(-1));
+        }
+        static rocsparse_status status()
+        {
+            return rocsparse_status_invalid_value;
+        }
+    };
+
+    // Argument validation table: `call` is invoked with the valid arguments `a...`,
+    // one of which is replaced per check. The position is a name from a local enum:
+    //
+    //   enum { HANDLE, M, VAL };
+    //   const arg_checker bad([](auto... a) { return rocsparse_xyz(a...); }, handle, m, val);
+    //   bad.check<M>(-1, rocsparse_status_invalid_size);
+    //
+    // sweep() runs the check that follows from the type of each argument, so only
+    // the checks that depend on a combination of arguments are written by hand.
+    // The arguments are stored with the types they are passed with; give a null
+    // pointer its pointer type, not nullptr.
+    template <typename F, typename... A>
+    class arg_checker
+    {
+        F                m_call;
+        std::tuple<A...> m_good;
+
+        template <size_t I>
+        bool sweep_one(std::initializer_list<size_t> skip) const
+        {
+            using arg_type = std::tuple_element_t<I, std::tuple<A...>>;
+            if constexpr(invalid_argument<arg_type>::exists)
+            {
+                if(std::find(skip.begin(), skip.end(), I) != skip.end())
+                {
+                    return false;
+                }
+                check<I>(invalid_argument<arg_type>::value(), invalid_argument<arg_type>::status());
+                return true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        template <size_t... I>
+        size_t sweep_all(std::initializer_list<size_t> skip, std::index_sequence<I...>) const
+        {
+            return (size_t{0} + ... + static_cast<size_t>(sweep_one<I>(skip)));
+        }
+
+    public:
+        arg_checker(F call, A... good)
+            : m_call(call)
+            , m_good(good...)
+        {
+        }
+
+        // The call with every argument valid.
+        rocsparse_status valid() const
+        {
+            return std::apply(m_call, m_good);
+        }
+
+        template <size_t I, typename V>
+        void check(V bad, rocsparse_status want) const
+        {
+            auto args         = m_good;
+            std::get<I>(args) = bad;
+            EXPECT_EQ(std::apply(m_call, args), want) << "invalid argument #" << I;
+        }
+
+        // A rejected value: the library reports it as an invalid value or an invalid size.
+        template <size_t I, typename V>
+        void check_invalid(V bad) const
+        {
+            auto args         = m_good;
+            std::get<I>(args) = bad;
+            const auto status = std::apply(m_call, args);
+            EXPECT_TRUE(status == rocsparse_status_invalid_value
+                        || status == rocsparse_status_invalid_size)
+                << "invalid argument #" << I << ", status " << status;
+        }
+
+        // For argument errors whose status code is not documented: any failure will do.
+        template <size_t I, typename V>
+        void check_fails(V bad) const
+        {
+            auto args         = m_good;
+            std::get<I>(args) = bad;
+            EXPECT_NE(std::apply(m_call, args), rocsparse_status_success)
+                << "invalid argument #" << I;
+        }
+
+        // Replaces each argument in turn by the invalid value of its type (see
+        // invalid_argument) and expects the status that goes with it, all other
+        // arguments being valid. The positions in `skip` are left out: use it for
+        // an argument that is only invalid in combination with another one, and
+        // check that combination by hand.
+        // Returns the number of arguments checked. Compare it with the number
+        // you expect, so that an argument that silently drops out of the sweep
+        // (because its type changed) fails the test.
+        size_t sweep(std::initializer_list<size_t> skip = {}) const
+        {
+            return sweep_all(skip, std::index_sequence_for<A...>{});
+        }
+    };
 
     // setenv / unsetenv do not exist on Windows.
     inline void set_env(const char* name, const char* value)

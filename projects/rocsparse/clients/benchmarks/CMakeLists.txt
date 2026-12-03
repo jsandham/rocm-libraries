@@ -31,6 +31,7 @@ if(BUILD_ROCSPARSE_ILP64)
 endif()
 
 set(ROCSPARSE_BENCHMARK_SOURCES
+  bench_spmv_csr.cpp
   client.cpp
   rocsparse_bench_app.cpp
   rocsparse_arguments_config.cpp
@@ -172,7 +173,6 @@ set(ROCSPARSE_CLIENTS_TESTINGS
 ../testings/testing_spmv_bsr.cpp
 ../testings/testing_spmv_coo.cpp
 ../testings/testing_spmv_coo_aos.cpp
-../testings/testing_spmv_csr.cpp
 ../testings/testing_spmv_csc.cpp
 ../testings/testing_spmv_ell.cpp
 ../testings/testing_v2_spmv_bsr.cpp
@@ -259,7 +259,7 @@ endif()
 apply_omp_settings(rocsparse-bench)
 
 # Target link libraries
-target_link_libraries(rocsparse-bench PRIVATE roc::rocsparse hip::host hip::device ${ROCSPARSE_CLIENT_LIBS})
+target_link_libraries(rocsparse-bench PRIVATE roc::rocsparse hip::host hip::device rocsparse-clients-kit ${ROCSPARSE_CLIENT_LIBS})
 if (rocsparseio_FOUND)
   target_link_libraries(rocsparse-bench PRIVATE roc::rocsparseio)
 endif()
