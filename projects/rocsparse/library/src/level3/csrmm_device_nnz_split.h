@@ -489,7 +489,7 @@ namespace rocsparse
 
             J left  = 0;
             J right = m;
-            J mid   = (left + right) / 2;
+            J mid   = left + (right - left) / 2;
             while((csr_row_ptr[left] - idx_base) < s0 && left < mid && right > mid)
             {
                 if((csr_row_ptr[mid] - idx_base) <= s0)
@@ -500,7 +500,7 @@ namespace rocsparse
                 {
                     right = mid;
                 }
-                mid = (left + right) / 2;
+                mid = left + (right - left) / 2;
             }
 
             row_limits[gid] = left;

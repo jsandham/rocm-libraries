@@ -51,7 +51,8 @@ namespace rocsparse
     }
 
     // The panel loads depend on the effective order of op(B), independent
-    // of C. For real inputs both transpose operations reverse that order.
+    // of C. Both transpose operations reverse that order; conjugation
+    // is handled separately when loading complex values.
     inline bool csrmm_column_B(rocsparse_operation trans_B, rocsparse_order order_B)
     {
         return (trans_B == rocsparse_operation_none) == (order_B == rocsparse_order_column);

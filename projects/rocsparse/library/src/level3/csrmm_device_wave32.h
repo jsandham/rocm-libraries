@@ -28,14 +28,15 @@
 #include "rocsparse_grid.hpp"
 #include "rocsparse_scalar.hpp"
 
+#include <limits>
 #include <type_traits>
 
 namespace rocsparse
 {
-    template <typename I, typename J, typename A, typename B, typename T>
-    static constexpr bool csrmm_wave32_types
-        = std::is_same_v<I, int32_t> && std::is_same_v<J, int32_t> && std::is_same_v<T, float>
-          && std::is_same_v<A, B>
+    // Only these combinations have a measured, shape-specific dispatch policy.
+    template <typename I, typename J, typename A>
+    static constexpr bool csrmm_wave32_tuned
+        = std::is_same_v<I, int32_t> && std::is_same_v<J, int32_t>
           && (std::is_same_v<A, _Float16> || std::is_same_v<A, rocsparse_bfloat16>);
 
     template <uint32_t G, uint32_t L, uint32_t W, bool COL = false, bool FULL = false>
@@ -48,6 +49,23 @@ namespace rocsparse
         static constexpr bool     full   = FULL;
     };
 
+    // Shared by direct and finishing passes for the other CSRMM combinations.
+    // Limit input vectors to 16 bytes and accumulators to eight elements.
+    // For narrow problems use scalar panels so the tail cannot cross a row.
+    template <typename A, typename J, typename Launch>
+    inline rocsparse_status csrmm_dispatch_wave32_basic(bool column, J n, Launch launch)
+    {
+        constexpr uint32_t width = sizeof(A) <= 2 ? 8 : 16 / sizeof(A);
+        if constexpr(width > 1)
+        {
+            if(n < static_cast<J>(width))
+            {
+                return column ? launch(csrmm_tile<8, 1, 1, true>{}) : launch(csrmm_tile<8, 1, 1>{});
+            }
+        }
+        return column ? launch(csrmm_tile<8, 1, width, true>{}) : launch(csrmm_tile<8, 4, width>{});
+    }
+
     enum class csrmm_pass
     {
         direct,
@@ -59,23 +77,39 @@ namespace rocsparse
     // LANES adjacent threads share a nonzero; GROUPS such sets reduce
     // independent slices of the row. Only the first set writes C. Dispatch
     // requires WIDTH <= n; a full tile also requires LANES * WIDTH to divide n.
-    template <typename Tile, csrmm_pass PASS, uint32_t CHUNK, bool COLUMN_C, typename A, typename C>
-    __global__ void csrmm_wave32_kernel(ROCSPARSE_DEVICE_HOST_SCALAR_PARAMS(float, alpha),
-                                        ROCSPARSE_DEVICE_HOST_SCALAR_PARAMS(float, beta),
-                                        bool    is_host_mode,
-                                        int32_t m,
-                                        int32_t n,
-                                        const int32_t* __restrict__ row_ptr,
-                                        const int32_t* __restrict__ col_ind,
+    template <typename Tile,
+              csrmm_pass PASS,
+              uint32_t   CHUNK,
+              bool       COLUMN_C,
+              typename T,
+              typename M,
+              typename I,
+              typename J,
+              typename A,
+              typename C>
+    __global__ void csrmm_wave32_kernel(ROCSPARSE_DEVICE_HOST_SCALAR_PARAMS(T, alpha),
+                                        ROCSPARSE_DEVICE_HOST_SCALAR_PARAMS(T, beta),
+                                        bool is_host_mode,
+                                        bool conj_A,
+                                        bool conj_B,
+                                        M    m,
+                                        J    n,
+                                        const I* __restrict__ row_ptr,
+                                        const J* __restrict__ col_ind,
                                         const A* __restrict__ values,
                                         const A* __restrict__ dense_B,
                                         int64_t ldb,
                                         C* __restrict__ dense_C,
                                         int64_t              ldc,
                                         rocsparse_index_base base,
-                                        const int32_t* __restrict__ limits,
-                                        const float* __restrict__ partials)
+                                        const J* __restrict__ limits,
+                                        const T* __restrict__ partials)
     {
+        // m counts chunks (I) in the split pass, rows (J) otherwise. A
+        // 64-bit offset matrix can have more chunks than fit in a 32-bit J.
+        using row_type             = std::make_unsigned_t<M>;
+        using offset_type          = std::make_unsigned_t<I>;
+        using column_type          = std::make_unsigned_t<J>;
         constexpr uint32_t GROUPS  = Tile::groups;
         constexpr uint32_t LANES   = Tile::lanes;
         constexpr uint32_t WIDTH   = Tile::width;
@@ -92,25 +126,29 @@ namespace rocsparse
 
         const uint32_t lane = hipThreadIdx_x % threads;
         const uint32_t rows = Tile::full ? 64 / threads : hipBlockDim_x / threads;
-        for(uint32_t row = hipBlockIdx_x * rows + hipThreadIdx_x / threads;
-            row < static_cast<uint32_t>(m);
-            row += hipGridDim_x * rows)
+        for(row_type row = row_type(hipBlockIdx_x) * rows + hipThreadIdx_x / threads;
+            row < static_cast<row_type>(m);
+            row += row_type(hipGridDim_x) * rows)
         {
-            uint32_t owner = row;
+            J owner;
             if constexpr(PASS == csrmm_pass::split)
             {
                 // Analysis already located the row containing this entry,
                 // except when its offset is shared with preceding empty rows.
                 owner               = limits[row];
-                const int32_t entry = int32_t(row * CHUNK + base);
+                const I entry       = static_cast<I>(row * CHUNK + base);
                 if(row_ptr[owner + 1] <= entry)
                 {
-                    owner = rocsparse::dichotomic_search<int32_t, int32_t>(
-                        owner + 1, limits[row + 1], entry, INT32_MAX, row_ptr);
+                    owner = rocsparse::dichotomic_search<I, J>(
+                        owner + 1, limits[row + 1], entry, std::numeric_limits<I>::max(), row_ptr);
                 }
             }
-            uint32_t   begin = row_ptr[owner] - base;
-            uint32_t   end   = alpha == 0 ? begin : row_ptr[owner + 1] - base;
+            else
+            {
+                owner = static_cast<J>(row);
+            }
+            offset_type begin = row_ptr[owner] - base;
+            offset_type end   = alpha == 0 ? begin : row_ptr[owner + 1] - base;
             const bool split = PASS != csrmm_pass::direct && end - begin >= CHUNK;
             if constexpr(PASS == csrmm_pass::split)
             {
@@ -120,27 +158,27 @@ namespace rocsparse
                 }
                 // Include the unaligned prefix with the first chunk. Each long
                 // row uses slots [ceil(begin/CHUNK), ceil(end/CHUNK)).
-                const uint32_t pos = row * CHUNK;
+                const offset_type pos = row * CHUNK;
                 if(pos - begin >= CHUNK)
                 {
                     begin = pos;
                 }
-                end = min(end, pos + CHUNK);
+                end = end < pos + CHUNK ? end : pos + CHUNK;
             }
-            for(uint32_t col = (hipBlockIdx_y * LANES + lane % LANES) * WIDTH;
-                col < static_cast<uint32_t>(n);
-                col += hipGridDim_y * LANES * WIDTH)
+            for(column_type col = (column_type(hipBlockIdx_y) * LANES + lane % LANES) * WIDTH;
+                col < static_cast<column_type>(n);
+                col += column_type(hipGridDim_y) * LANES * WIDTH)
             {
                 // Shift a partial vector left within B, never across a row boundary.
                 // Its overlapping prefix is discarded before reading or writing C.
-                const uint32_t start
-                    = Tile::full ? col : min(col, static_cast<uint32_t>(n) - WIDTH);
-                float sum[WIDTH]{};
+                const column_type last_start = static_cast<column_type>(n) - WIDTH;
+                const column_type start      = Tile::full || col < last_start ? col : last_start;
+                T                 sum[WIDTH]{};
                 if(PASS == csrmm_pass::finish && split)
                 {
-                    const uint32_t first = (begin + CHUNK - 1) / CHUNK;
-                    const uint32_t last  = (end + CHUNK - 1) / CHUNK;
-                    for(uint32_t p = first + lane / LANES; p < last; p += GROUPS)
+                    const offset_type first = (begin + CHUNK - 1) / CHUNK;
+                    const offset_type last  = (end + CHUNK - 1) / CHUNK;
+                    for(offset_type p = first + lane / LANES; p < last; p += GROUPS)
                     {
 #pragma unroll
                         for(uint32_t i = 0; i < WIDTH; ++i)
@@ -151,12 +189,12 @@ namespace rocsparse
                 }
                 else
                 {
-                    // Unsigned offsets leave room for the last step past INT32_MAX.
+                    // Unsigned offsets leave room for the last step past max(I).
 #pragma unroll 4
-                    for(uint32_t j = begin + lane / LANES; j < end; j += GROUPS)
+                    for(offset_type j = begin + lane / LANES; j < end; j += GROUPS)
                     {
-                        const float   value = static_cast<float>(values[j]);
-                        const int32_t k     = col_ind[j] - base;
+                        const T value = rocsparse::conj_val(static_cast<T>(values[j]), conj_A);
+                        const J k     = col_ind[j] - base;
                         A             b[WIDTH];
                         if constexpr(COLUMN)
                         {
@@ -174,7 +212,8 @@ namespace rocsparse
 #pragma unroll
                         for(uint32_t i = 0; i < WIDTH; ++i)
                         {
-                            sum[i] = rocsparse::fma<float>(value, static_cast<float>(b[i]), sum[i]);
+                            sum[i] = rocsparse::fma<T>(
+                                value, rocsparse::conj_val(static_cast<T>(b[i]), conj_B), sum[i]);
                         }
                     }
                 }
@@ -199,12 +238,12 @@ namespace rocsparse
                         // output, never an element updated by a neighbor.
                         if(beta != 0)
                         {
-                            float old[WIDTH];
+                            T old[WIDTH];
 #pragma unroll
                             for(uint32_t i = 0; i < WIDTH; ++i)
                             {
-                                const uint32_t q = max(col, start + i);
-                                old[i]           = static_cast<float>(
+                                const column_type q = col > start + i ? col : start + i;
+                                old[i]              = static_cast<T>(
                                     dense_C[COLUMN_C ? row + q * ldc : row * ldc + q]);
                             }
 #pragma unroll
@@ -214,7 +253,7 @@ namespace rocsparse
                                 {
                                     C& out = dense_C[COLUMN_C ? row + (start + i) * ldc
                                                               : row * ldc + start + i];
-                                    out    = rocsparse::fma<float>(beta, old[i], alpha * sum[i]);
+                                    out    = rocsparse::fma<T>(beta, old[i], alpha * sum[i]);
                                 }
                             }
                             continue;
@@ -252,9 +291,8 @@ namespace rocsparse
                                 C& out = dense_C[COLUMN_C ? row + (start + i) * ldc
                                                           : row * ldc + start + i];
                                 out    = beta == 0 ? alpha * sum[i]
-                                                   : rocsparse::fma<float>(beta,
-                                                                        static_cast<float>(out),
-                                                                        alpha * sum[i]);
+                                                   : rocsparse::fma<T>(
+                                                      beta, static_cast<T>(out), alpha * sum[i]);
                             }
                         }
                     }
@@ -272,37 +310,43 @@ namespace rocsparse
     template <typename Tile,
               csrmm_pass PASS  = csrmm_pass::direct,
               uint32_t   CHUNK = 1,
+              typename M,
+              typename I,
+              typename J,
+              typename T,
               typename A,
               typename C>
     inline rocsparse_status csrmm_wave32_launch(rocsparse_handle     handle,
-                                                int32_t              m,
-                                                int32_t              n,
-                                                const float*         alpha,
-                                                const int32_t*       offsets,
-                                                const int32_t*       indices,
+                                                M                    m,
+                                                J                    n,
+                                                bool                 conj_A,
+                                                bool                 conj_B,
+                                                const T*             alpha,
+                                                const I*             offsets,
+                                                const J*             indices,
                                                 const A*             values,
                                                 const A*             b,
                                                 int64_t              ldb,
-                                                const float*         beta,
+                                                const T*             beta,
                                                 C*                   c,
                                                 int64_t              ldc,
                                                 rocsparse_order      order_C,
                                                 rocsparse_index_base base,
-                                                const int32_t*       limits   = nullptr,
-                                                const float*         partials = nullptr)
+                                                const J*             limits   = nullptr,
+                                                const T*             partials = nullptr)
     {
         // A larger block improves reuse for wide column-major outputs;
         // smaller grids need more independently schedulable blocks.
-        const bool     wide_column = Tile::column && Tile::width == 8 && int64_t(m) * n > 65536;
+        const bool     wide_column = Tile::column && Tile::width == 8 && m > 65536 / n;
         const uint32_t block       = m <= 4096 && !wide_column ? 64 : 256;
         const uint32_t rows        = block / (Tile::groups * Tile::lanes);
-        const uint32_t panels      = (n - 1) / (Tile::lanes * Tile::width) + 1;
+        const auto     panels      = rocsparse::ceil_div(n, Tile::lanes * Tile::width);
         // Keep the layout decision out of the unrolled store loop. The
         // first pass always writes a contiguous scratch panel.
         auto launch = [&](auto column_C) -> rocsparse_status {
             RETURN_IF_HIPLAUNCHKERNELGGL_ERROR(
                 (rocsparse::csrmm_wave32_kernel<Tile, PASS, CHUNK, decltype(column_C)::value>),
-                dim3(get_grid_size_x(handle, (m - 1) / rows + 1, block),
+                dim3(get_grid_size_x(handle, rocsparse::ceil_div(m, rows), block),
                      get_grid_size_y(handle, panels)),
                 dim3(block),
                 0,
@@ -310,6 +354,8 @@ namespace rocsparse
                 ROCSPARSE_DEVICE_HOST_SCALAR_ARGS(handle, alpha),
                 ROCSPARSE_DEVICE_HOST_SCALAR_ARGS(handle, beta),
                 handle->pointer_mode == rocsparse_pointer_mode_host,
+                conj_A,
+                conj_B,
                 m,
                 n,
                 offsets,

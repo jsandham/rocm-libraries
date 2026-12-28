@@ -165,7 +165,7 @@ namespace rocsparse
 
         // At width 32 all four eight-column panels are full. Use the register
         // reduction below instead of staging these short row grids in LDS.
-        const bool use_panels = csrmm_wave32_types<I, J, A, B, T> && n == 32 && m <= 4096
+        const bool use_panels = csrmm_wave32_tuned<I, J, A> && n == 32 && m <= 4096
                                 && batch_count_C == 1 && rocsparse::csrmm_use_gfx1250_tiles(handle);
         if(n <= 32 && !use_panels)
         {
@@ -1016,40 +1016,45 @@ namespace rocsparse
         // Run different csrmv kernels
         if(trans_A == rocsparse_operation_none)
         {
-            if constexpr(csrmm_wave32_types<I, J, A, B, T>)
+            if(batch_count_C == 1 && m > 0 && n > 0 && rocsparse::csrmm_use_gfx1250_tiles(handle))
             {
-                if(batch_count_C == 1 && m > 0 && n > 0
-                   && rocsparse::csrmm_use_gfx1250_tiles(handle))
+                const bool column_B = rocsparse::csrmm_column_B(trans_B, order_B);
+                auto       launch   = [&](auto config) -> rocsparse_status {
+                    return csrmm_wave32_launch<decltype(config)>(handle,
+                                                                 m,
+                                                                 n,
+                                                                 conj_A,
+                                                                 conj_B,
+                                                                 alpha_device_host,
+                                                                 csr_row_ptr,
+                                                                 csr_col_ind,
+                                                                 csr_val,
+                                                                 dense_B,
+                                                                 ldb,
+                                                                 beta_device_host,
+                                                                 dense_C,
+                                                                 ldc,
+                                                                 order_C,
+                                                                 descr->base);
+                };
+                if constexpr(csrmm_wave32_tuned<I, J, A>)
                 {
-                    auto launch = [&](auto config) -> rocsparse_status {
-                        return csrmm_wave32_launch<decltype(config)>(handle,
-                                                                     m,
-                                                                     n,
-                                                                     alpha_device_host,
-                                                                     csr_row_ptr,
-                                                                     csr_col_ind,
-                                                                     csr_val,
-                                                                     dense_B,
-                                                                     ldb,
-                                                                     beta_device_host,
-                                                                     dense_C,
-                                                                     ldc,
-                                                                     order_C,
-                                                                     descr->base);
-                    };
-                    const auto status
-                        = csrmm_dispatch_wave32<C>(rocsparse::csrmm_column_B(trans_B, order_B),
-                                                   order_C == rocsparse_order_column,
-                                                   m,
-                                                   n,
-                                                   k,
-                                                   nnz,
-                                                   max_row_nnz,
-                                                   launch);
+                    const auto status = csrmm_dispatch_wave32<C>(column_B,
+                                                                 order_C == rocsparse_order_column,
+                                                                 m,
+                                                                 n,
+                                                                 k,
+                                                                 nnz,
+                                                                 max_row_nnz,
+                                                                 launch);
                     if(status != rocsparse_status_continue)
                     {
                         return status;
                     }
+                }
+                else
+                {
+                    return csrmm_dispatch_wave32_basic<A>(column_B, n, launch);
                 }
             }
 

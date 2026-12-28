@@ -593,60 +593,69 @@ namespace rocsparse
                 RETURN_IF_ROCSPARSE_ERROR(rocsparse_status_invalid_pointer);
             }
 
-            if constexpr(csrmm_wave32_types<I, J, A, B, T>)
+            // Preserve the measured native FP32 atomic path for row-major
+            // half/bfloat16 products. Other types use compute-precision partials.
+            const bool column_B = rocsparse::csrmm_column_B(trans_B, order_B);
+            const bool use_partials
+                = !csrmm_wave32_tuned<I, J, A> || column_B || !std::is_same_v<C, float>;
+            if(use_partials && batch_count_C == 1 && nnz >= NNZ_PER_BLOCK && m > 0 && n > 0
+               && rocsparse::csrmm_use_gfx1250_tiles(handle))
             {
-                // Row-major op(B) with FP32 output has fast native atomic adds.
-                // Keep FP32 partials for low-precision C, including sparse
-                // columns where rounding on each chunk can lose accuracy.
-                const bool column_B     = rocsparse::csrmm_column_B(trans_B, order_B);
-                const bool use_partials = column_B || !std::is_same_v<C, float>;
-                if(use_partials && batch_count_C == 1 && nnz >= NNZ_PER_BLOCK && m > 0 && n > 0
-                   && rocsparse::csrmm_use_gfx1250_tiles(handle))
+                // Match the workspace layout in csrmm_buffer_size_template_nnz_split:
+                // two padded J arrays followed by one vector of T per chunk.
+                const I blocks   = (nnz - 1) / NNZ_PER_BLOCK + 1;
+                auto*   limits   = static_cast<J*>(temp_buffer);
+                auto*   partials = reinterpret_cast<T*>(limits + (blocks / 256 + 1) * 256
+                                                      + ((blocks - 1) / 256 + 1) * 256);
+                auto    launch   = [&](auto split, auto finish) -> rocsparse_status {
+                    RETURN_IF_ROCSPARSE_ERROR(
+                        (csrmm_wave32_launch<decltype(split), csrmm_pass::split, NNZ_PER_BLOCK>(
+                            handle,
+                            blocks,
+                            n,
+                            conj_A,
+                            conj_B,
+                            alpha_device_host,
+                            csr_row_ptr,
+                            csr_col_ind,
+                            csr_val,
+                            dense_B,
+                            ldb,
+                            beta_device_host,
+                            partials,
+                            n,
+                            rocsparse_order_row,
+                            descr->base,
+                            limits)));
+                    return csrmm_wave32_launch<decltype(finish), csrmm_pass::finish, NNZ_PER_BLOCK>(
+                        handle,
+                        m,
+                        n,
+                        conj_A,
+                        conj_B,
+                        alpha_device_host,
+                        csr_row_ptr,
+                        csr_col_ind,
+                        csr_val,
+                        dense_B,
+                        ldb,
+                        beta_device_host,
+                        dense_C,
+                        ldc,
+                        order_C,
+                        descr->base,
+                        static_cast<const J*>(nullptr),
+                        partials);
+                };
+                if constexpr(!csrmm_wave32_tuned<I, J, A>)
                 {
-                    // Use the existing nnz-split workspace. One FP32 vector per
-                    // aligned chunk removes packed atomics on long rows, and
-                    // ensures that C is converted only once after the reduction.
-                    const int32_t blocks = (nnz - 1) / NNZ_PER_BLOCK + 1;
-                    auto*         limits = static_cast<int32_t*>(temp_buffer);
-                    auto* partials = reinterpret_cast<float*>(limits + (blocks / 256 + 1) * 256
-                                                              + ((blocks - 1) / 256 + 1) * 256);
-                    auto  launch   = [&](auto split, auto finish) -> rocsparse_status {
-                        RETURN_IF_ROCSPARSE_ERROR(
-                            (csrmm_wave32_launch<decltype(split), csrmm_pass::split, NNZ_PER_BLOCK>(
-                                handle,
-                                blocks,
-                                n,
-                                alpha_device_host,
-                                csr_row_ptr,
-                                csr_col_ind,
-                                csr_val,
-                                dense_B,
-                                ldb,
-                                beta_device_host,
-                                partials,
-                                n,
-                                rocsparse_order_row,
-                                descr->base,
-                                limits)));
-                        return csrmm_wave32_launch<decltype(finish),
-                                                      csrmm_pass::finish,
-                                                      NNZ_PER_BLOCK>(handle,
-                                                                  m,
-                                                                  n,
-                                                                  alpha_device_host,
-                                                                  csr_row_ptr,
-                                                                  csr_col_ind,
-                                                                  csr_val,
-                                                                  dense_B,
-                                                                  ldb,
-                                                                  beta_device_host,
-                                                                  dense_C,
-                                                                  ldc,
-                                                                  order_C,
-                                                                  descr->base,
-                                                                  nullptr,
-                                                                  partials);
-                    };
+                    return csrmm_dispatch_wave32_basic<A>(column_B, n, [&](auto finish) {
+                        using tile = decltype(finish);
+                        return launch(csrmm_tile<32, 1, tile::width, tile::column>{}, finish);
+                    });
+                }
+                else
+                {
                     if(column_B)
                     {
                         // For sparse rows and row-major C, coalesce the final
