@@ -193,7 +193,9 @@ rocsparse_status rocsparse::csrmm_analysis(rocsparse_handle          handle,
                                                 alg_info->is_batched,
                                                 handle->properties.multiProcessorCount,
                                                 *alg_info->profile,
-                                                alg));
+                                                alg,
+                                                alg_info->row_split_limit,
+                                                alg_info->chunk_long_rows));
     }
 
     rocsparse::csrmm_analysis_t f;

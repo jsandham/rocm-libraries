@@ -297,8 +297,47 @@ namespace rocsparse
             // descriptor-owned profile plus the batch flag) are bundled into one
             // context so the reduction runs once, on the non-capturing analysis
             // stage.
-            const rocsparse::spmm_default_alg_info alg_info{
+            rocsparse::spmm_default_alg_info alg_info{
                 &mat_A->line_profile, rocsparse::spmm_is_batched(mat_C->batch_count)};
+
+            if(csrmm_alg == rocsparse_csrmm_alg_default && trans_A == rocsparse_operation_none
+               && !alg_info.is_batched && mat_A->row_type == rocsparse_indextype_i32
+               && mat_A->col_type == rocsparse_indextype_i32
+               && alpha_type == rocsparse_datatype_f32_r && mat_B->data_type == mat_A->data_type
+               && (mat_C->data_type == mat_A->data_type
+                   || mat_C->data_type == rocsparse_datatype_f32_r)
+               && (mat_A->data_type == rocsparse_datatype_f16_r
+                   || mat_A->data_type == rocsparse_datatype_bf16_r)
+               && rocsparse::csrmm_use_gfx1250_tiles(handle))
+            {
+                const bool column_B     = rocsparse::csrmm_column_B(trans_B, mat_B->order);
+                const bool fp32_atomics = !column_B && mat_C->data_type == rocsparse_datatype_f32_r;
+                if(m <= 4096)
+                {
+                    // Narrow outputs have few independent panels. Retain nnz-split
+                    // sooner for these, or when native FP32 atomic adds are cheap.
+                    const bool narrow = column_B ? n <= 32 || (n < 128 && mat_A->nnz < 64 * m)
+                                                 : n < 32 && m > 1024 && mat_A->nnz < 64 * m;
+                    if(fp32_atomics && m > 1024 && n < 32)
+                    {
+                        alg_info.row_split_limit = 256;
+                    }
+                    else
+                    {
+                        alg_info.row_split_limit = (narrow || fp32_atomics) && n > 1 ? 512 : 1024;
+                    }
+                }
+                else
+                {
+                    // Wide outputs already expose parallelism across panels.
+                    // Strided B reads need more work per row to amortize the
+                    // finishing pass once there are several panels.
+                    const int min_entries    = column_B && mat_C->order == rocsparse_order_row
+                                                   ? 16
+                                                   : (column_B && n > 32 ? 8 : 4);
+                    alg_info.chunk_long_rows = n <= 256 && mat_A->nnz >= min_entries * m;
+                }
+            }
 
             switch(stage)
             {

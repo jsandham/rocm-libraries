@@ -645,4 +645,81 @@ void testing_spmm_csr_extra(const Arguments& arg)
 
         check_structure(hrow_ptr, hcol_ind, k);
     }
+
+    // Empty rows at chunk boundaries and rows of 255, 256 and 257 entries.
+    // One-based indexing, a partial final vector, and beta = 1 also catch
+    // overwriting the overlap of the last two vectors.
+    if(rocsparse_clients::current_arch_from("gfx1250"))
+    {
+        constexpr int32_t    offsets[] = {1, 1, 2, 257, 257, 513, 513, 770, 1025, 2050};
+        constexpr int32_t    rows = 9, cols = 17, inner = 1025, count = offsets[rows] - 1;
+        const float          one       = 1;
+        const auto           half_type = rocsparse_datatype_f16_r;
+        host_vector<int32_t> indices(count);
+        for(int32_t i = 0; i < rows; ++i)
+        {
+            for(int32_t j = offsets[i]; j < offsets[i + 1]; ++j)
+            {
+                indices[j - 1] = j - offsets[i] + 1;
+            }
+        }
+        host_vector<_Float16> values(count, 1), b(inner * cols), c(rows * cols, -1);
+        // The first chunk sums to 2303, not representable in FP16. The
+        // opposite sign in the next chunk makes premature rounding visible
+        // in the final result, which is exactly representable.
+        const int32_t last_row = offsets[rows - 1] - 1;
+        values[last_row]       = 2048;
+        values[last_row + 256] = -2048;
+        for(int32_t j = 0; j < inner * cols; ++j)
+        {
+            b[j] = (j % cols) % 2;
+        }
+        device_vector<int32_t>  ptr(rows + 1), ind(count);
+        device_vector<_Float16> val(count), db(inner * cols), dc(rows * cols);
+        CHECK_HIP_ERROR(hipMemcpy(ptr, offsets, sizeof(offsets), hipMemcpyHostToDevice));
+        CHECK_HIP_ERROR(
+            hipMemcpy(ind, indices.data(), count * sizeof(int32_t), hipMemcpyHostToDevice));
+        CHECK_HIP_ERROR(
+            hipMemcpy(val, values.data(), count * sizeof(_Float16), hipMemcpyHostToDevice));
+        CHECK_HIP_ERROR(
+            hipMemcpy(db, b.data(), b.size() * sizeof(_Float16), hipMemcpyHostToDevice));
+        CHECK_HIP_ERROR(
+            hipMemcpy(dc, c.data(), c.size() * sizeof(_Float16), hipMemcpyHostToDevice));
+        rocsparse_local_spmat a(
+            rows, inner, count, ptr, ind, val, itype, jtype, rocsparse_index_base_one, half_type);
+        rocsparse_local_dnmat mat_b(inner, cols, cols, db, half_type, rocsparse_order_row);
+        rocsparse_local_dnmat mat_c(rows, cols, cols, dc, half_type, rocsparse_order_row);
+        size_t                bytes = 0;
+        auto                  run   = [&](rocsparse_spmm_stage stage, void* buffer) {
+            return rocsparse_spmm(handle,
+                                  rocsparse_operation_none,
+                                  rocsparse_operation_none,
+                                  &one,
+                                  a,
+                                  mat_b,
+                                  &one,
+                                  mat_c,
+                                  rocsparse_datatype_f32_r,
+                                  rocsparse_spmm_alg_csr_nnz_split,
+                                  stage,
+                                  &bytes,
+                                  buffer);
+        };
+        CHECK_ROCSPARSE_ERROR(run(rocsparse_spmm_stage_buffer_size, nullptr));
+        device_vector<char> workspace(bytes);
+        CHECK_ROCSPARSE_ERROR(run(rocsparse_spmm_stage_preprocess, workspace));
+        CHECK_ROCSPARSE_ERROR(run(rocsparse_spmm_stage_compute, workspace));
+        CHECK_HIP_ERROR(
+            hipMemcpy(c.data(), dc, c.size() * sizeof(_Float16), hipMemcpyDeviceToHost));
+        host_vector<_Float16> expected(rows * cols);
+        for(int32_t i = 0; i < rows; ++i)
+        {
+            const int32_t sum = offsets[i + 1] - offsets[i] - (i == rows - 1 ? 2 : 0);
+            for(int32_t j = 0; j < cols; ++j)
+            {
+                expected[i * cols + j] = sum * (j % 2) - 1;
+            }
+        }
+        unit_check_general<_Float16>(cols, rows, expected.data(), cols, c.data(), cols);
+    }
 }

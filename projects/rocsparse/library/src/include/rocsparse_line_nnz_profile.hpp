@@ -60,6 +60,8 @@ namespace rocsparse
     {
         line_nnz_profile* profile{}; // structural line-length profile (filled at analysis)
         bool              is_batched{}; // whether the multiply is batched
+        int64_t           row_split_limit{}; // keep row-split up to this max row length
+        bool              chunk_long_rows{}; // allow an earlier nnz-split for long rows
     };
 
     // Computes \p profile from an \p offsets array of length (nlines + 1) using a

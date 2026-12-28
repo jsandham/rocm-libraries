@@ -59,7 +59,8 @@ namespace rocsparse
                                         int64_t                   batch_stride_C,
                                         rocsparse_order           order_C,
                                         void*                     temp_buffer,
-                                        bool                      force_conj_A);
+                                        bool                      force_conj_A,
+                                        int64_t                   max_row_nnz);
 
     using csrmm_tuple = std::tuple<rocsparse_datatype,
                                    rocsparse_indextype,
@@ -384,14 +385,23 @@ rocsparse_status rocsparse::csrmm(rocsparse_handle          handle,
     // Re-derive the same load-balanced choice made at analysis from the cached
     // profile. Pure and launch-free, so the capture-sensitive compute stage stays
     // free of kernels and synchronizations.
+    // A positive maximum is a performance hint for row-split. Explicit
+    // algorithms and callers without analysis use the profile-free tiles.
+    int64_t max_row_nnz = 0;
     if(alg == rocsparse_csrmm_alg_default && alg_info != nullptr && alg_info->profile != nullptr)
     {
+        if(alg_info->profile->known)
+        {
+            max_row_nnz = alg_info->profile->max;
+        }
         RETURN_IF_ROCSPARSE_ERROR(
             rocsparse::csrmm_select_default_alg(trans_A,
                                                 alg_info->is_batched,
                                                 handle->properties.multiProcessorCount,
                                                 *alg_info->profile,
-                                                alg));
+                                                alg,
+                                                alg_info->row_split_limit,
+                                                alg_info->chunk_long_rows));
     }
 
     rocsparse::csrmm_t f;
@@ -431,7 +441,8 @@ rocsparse_status rocsparse::csrmm(rocsparse_handle          handle,
                                 batch_stride_C,
                                 order_C,
                                 temp_buffer,
-                                force_conj_A));
+                                force_conj_A,
+                                max_row_nnz));
 
     return rocsparse_status_success;
 }

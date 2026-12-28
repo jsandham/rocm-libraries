@@ -45,6 +45,18 @@ namespace rocsparse
         return batch_count_C > 1;
     }
 
+    inline bool csrmm_use_gfx1250_tiles(rocsparse_handle handle)
+    {
+        return handle->wavefront_size == 32 && rocsparse::handle_get_arch_name(handle) == "gfx1250";
+    }
+
+    // The panel loads depend on the effective order of op(B), independent
+    // of C. For real inputs both transpose operations reverse that order.
+    inline bool csrmm_column_B(rocsparse_operation trans_B, rocsparse_order order_B)
+    {
+        return (trans_B == rocsparse_operation_none) == (order_B == rocsparse_order_column);
+    }
+
     template <typename T, typename I, typename J, typename A>
     rocsparse_status csrmm_buffer_size_template(rocsparse_handle          handle,
                                                 rocsparse_operation       trans_A,
@@ -104,7 +116,8 @@ namespace rocsparse
                                              int64_t                   batch_stride_C,
                                              rocsparse_order           order_C,
                                              void*                     temp_buffer,
-                                             bool                      force_conj_A);
+                                             bool                      force_conj_A,
+                                             int64_t                   max_row_nnz = 0);
 
     template <typename T, typename I, typename J, typename A, typename B, typename C>
     rocsparse_status csrmm_template(rocsparse_handle          handle,
@@ -135,7 +148,8 @@ namespace rocsparse
                                     int64_t                   batch_stride_C,
                                     rocsparse_order           order_C,
                                     void*                     temp_buffer,
-                                    bool                      force_conj_A);
+                                    bool                      force_conj_A,
+                                    int64_t                   max_row_nnz = 0);
 
     rocsparse_status csrmm_buffer_size(rocsparse_handle          handle,
                                        rocsparse_operation       trans_A,
@@ -197,8 +211,11 @@ namespace rocsparse
     //     profile.max * cu_count >= C * profile.nnz
     //
     // where cu_count is the device compute-unit count (queried from the handle)
-    // and C is a single dimensionless constant; this replaces the previous pair
-    // of architecture-specific absolute thresholds and self-scales with the GPU.
+    // and C is a single dimensionless constant. For kernels that parallelize
+    // across output panels, row_split_limit can exempt short rows from this
+    // test; a small number of rows alone need not imply poor utilization.
+    // Conversely, chunk_long_rows permits an earlier switch to nnz-split
+    // when the reduction can use FP32 partials or native FP32 atomic adds.
     // With nothing cached, or for an explicit (non-default) algorithm, the
     // algorithm is returned unchanged. The profile is computed once on the
     // preprocess (analysis) stage; the selector is then re-applied identically on
@@ -211,7 +228,9 @@ namespace rocsparse
                                               bool                               is_batched,
                                               int32_t                            cu_count,
                                               const rocsparse::line_nnz_profile& profile,
-                                              rocsparse_csrmm_alg&               alg);
+                                              rocsparse_csrmm_alg&               alg,
+                                              int64_t row_split_limit = 0,
+                                              bool    chunk_long_rows = false);
 
     // When \p alg is the format default and \p alg_info carries a non-null, known
     // profile, csrmm resolves it to the same load-balanced algorithm chosen at

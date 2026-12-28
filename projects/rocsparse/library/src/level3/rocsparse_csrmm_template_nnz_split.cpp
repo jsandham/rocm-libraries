@@ -28,6 +28,7 @@
 
 #include "csrmm/nnz_split/kernel_declarations.h"
 #include "csrmm_device_nnz_split.h"
+#include "csrmm_device_wave32.h"
 #include "rocsparse_common.h"
 #include "rocsparse_csrmm.hpp"
 
@@ -590,6 +591,97 @@ namespace rocsparse
             if(temp_buffer == nullptr)
             {
                 RETURN_IF_ROCSPARSE_ERROR(rocsparse_status_invalid_pointer);
+            }
+
+            if constexpr(csrmm_wave32_types<I, J, A, B, T>)
+            {
+                // Row-major op(B) with FP32 output has fast native atomic adds.
+                // Keep FP32 partials for low-precision C, including sparse
+                // columns where rounding on each chunk can lose accuracy.
+                const bool column_B     = rocsparse::csrmm_column_B(trans_B, order_B);
+                const bool use_partials = column_B || !std::is_same_v<C, float>;
+                if(use_partials && batch_count_C == 1 && nnz >= NNZ_PER_BLOCK && m > 0 && n > 0
+                   && rocsparse::csrmm_use_gfx1250_tiles(handle))
+                {
+                    // Use the existing nnz-split workspace. One FP32 vector per
+                    // aligned chunk removes packed atomics on long rows, and
+                    // ensures that C is converted only once after the reduction.
+                    const int32_t blocks = (nnz - 1) / NNZ_PER_BLOCK + 1;
+                    auto*         limits = static_cast<int32_t*>(temp_buffer);
+                    auto* partials = reinterpret_cast<float*>(limits + (blocks / 256 + 1) * 256
+                                                              + ((blocks - 1) / 256 + 1) * 256);
+                    auto  launch   = [&](auto split, auto finish) -> rocsparse_status {
+                        RETURN_IF_ROCSPARSE_ERROR(
+                            (csrmm_wave32_launch<decltype(split), csrmm_pass::split, NNZ_PER_BLOCK>(
+                                handle,
+                                blocks,
+                                n,
+                                alpha_device_host,
+                                csr_row_ptr,
+                                csr_col_ind,
+                                csr_val,
+                                dense_B,
+                                ldb,
+                                beta_device_host,
+                                partials,
+                                n,
+                                rocsparse_order_row,
+                                descr->base,
+                                limits)));
+                        return csrmm_wave32_launch<decltype(finish),
+                                                      csrmm_pass::finish,
+                                                      NNZ_PER_BLOCK>(handle,
+                                                                  m,
+                                                                  n,
+                                                                  alpha_device_host,
+                                                                  csr_row_ptr,
+                                                                  csr_col_ind,
+                                                                  csr_val,
+                                                                  dense_B,
+                                                                  ldb,
+                                                                  beta_device_host,
+                                                                  dense_C,
+                                                                  ldc,
+                                                                  order_C,
+                                                                  descr->base,
+                                                                  nullptr,
+                                                                  partials);
+                    };
+                    if(column_B)
+                    {
+                        // For sparse rows and row-major C, coalesce the final
+                        // writes across four vectors instead of one.
+                        if(order_C == rocsparse_order_row && m > 4096 && n >= 8 && nnz < 16LL * m)
+                        {
+                            return n < 32 ? launch(csrmm_tile<32, 1, 4, true>{},
+                                                   csrmm_tile<2, 4, 4, true>{})
+                                          : launch(csrmm_tile<32, 1, 4, true>{},
+                                                   csrmm_tile<4, 4, 4, true>{});
+                        }
+                        // Most rows on the finishing pass are short. In very
+                        // sparse graphs, pack sixteen rows into a single wave.
+                        if(nnz < 4LL * m)
+                        {
+                            return n < 4 ? launch(csrmm_tile<32, 1, 1, true>{},
+                                                  csrmm_tile<2, 1, 1, true>{})
+                                         : launch(csrmm_tile<32, 1, 4, true>{},
+                                                  csrmm_tile<2, 1, 4, true>{});
+                        }
+                        return n < 4 ? launch(csrmm_tile<32, 1, 1, true>{},
+                                              csrmm_tile<8, 1, 1, true>{})
+                                     : launch(csrmm_tile<32, 1, 4, true>{},
+                                              csrmm_tile<8, 1, 4, true>{});
+                    }
+                    if(n < 4)
+                    {
+                        return launch(csrmm_tile<32, 1, 1>{}, csrmm_tile<8, 1, 1>{});
+                    }
+                    if(n < 16)
+                    {
+                        return launch(csrmm_tile<32, 1, 4>{}, csrmm_tile<4, 2, 4>{});
+                    }
+                    return launch(csrmm_tile<8, 4, 8>{}, csrmm_tile<4, 8, 8>{});
+                }
             }
 
             if((order_B == rocsparse_order_column && trans_B == rocsparse_operation_none)

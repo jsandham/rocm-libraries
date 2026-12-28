@@ -158,6 +158,39 @@ TEST(internal_hostblocks_csrmm_alg, guards_keep_default)
               rocsparse_csrmm_alg_default);
 }
 
+TEST(internal_hostblocks_csrmm_alg, short_rows_with_column_parallelism)
+{
+    // Even a uniform 64-row matrix trips the imbalance test on a 256-CU GPU.
+    // The exemption must be inclusive, and must never override an explicit choice.
+    const rocsparse::line_nnz_profile profile{true, 64 * 128, 128};
+    auto                              select = [&](int64_t limit, rocsparse_csrmm_alg alg) {
+        EXPECT_EQ(rocsparse::csrmm_select_default_alg(
+                      rocsparse_operation_none, false, 256, profile, alg, limit),
+                  rocsparse_status_success);
+        return alg;
+    };
+    EXPECT_EQ(select(0, rocsparse_csrmm_alg_default), rocsparse_csrmm_alg_nnz_split);
+    EXPECT_EQ(select(127, rocsparse_csrmm_alg_default), rocsparse_csrmm_alg_nnz_split);
+    EXPECT_EQ(select(128, rocsparse_csrmm_alg_default), rocsparse_csrmm_alg_default);
+    EXPECT_EQ(select(128, rocsparse_csrmm_alg_nnz_split), rocsparse_csrmm_alg_nnz_split);
+}
+
+TEST(internal_hostblocks_csrmm_alg, long_row_partials)
+{
+    auto select = [](int64_t nnz, int64_t longest, bool enabled) {
+        rocsparse_csrmm_alg alg = rocsparse_csrmm_alg_default;
+        EXPECT_EQ(rocsparse::csrmm_select_default_alg(
+                      rocsparse_operation_none, false, 256, {true, nnz, longest}, alg, 0, enabled),
+                  rocsparse_status_success);
+        return alg;
+    };
+    // Eight chunks and exactly half a CU's share of the matrix.
+    EXPECT_EQ(select(2048 * 512, 2048, true), rocsparse_csrmm_alg_nnz_split);
+    EXPECT_EQ(select(2048 * 512 + 1, 2048, true), rocsparse_csrmm_alg_default);
+    EXPECT_EQ(select(2047 * 512, 2047, true), rocsparse_csrmm_alg_default);
+    EXPECT_EQ(select(2048 * 512, 2048, false), rocsparse_csrmm_alg_default);
+}
+
 TEST(internal_hostblocks_csrmm_alg, imbalance_threshold)
 {
     // Balanced enough to keep row-split: max * cu = 1 * 1 = 1 < 3 * 100.

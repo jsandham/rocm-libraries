@@ -30,7 +30,9 @@ rocsparse_status rocsparse::csrmm_select_default_alg(rocsparse_operation        
                                                      bool                               is_batched,
                                                      int32_t                            cu_count,
                                                      const rocsparse::line_nnz_profile& profile,
-                                                     rocsparse_csrmm_alg&               alg)
+                                                     rocsparse_csrmm_alg&               alg,
+                                                     int64_t row_split_limit,
+                                                     bool    chunk_long_rows)
 {
     // Only the format-default algorithm is auto-tuned. Any explicit user choice
     // (row_split / nnz_split / merge_path) is honored unchanged.
@@ -44,7 +46,7 @@ rocsparse_status rocsparse::csrmm_select_default_alg(rocsparse_operation        
     // cached (e.g. the preprocess/analysis stage was skipped, so compute runs
     // without a profile) keep the historical, capture-safe row-split default.
     if(trans_A != rocsparse_operation_none || is_batched || !profile.known || profile.nnz <= 0
-       || cu_count <= 0)
+       || cu_count <= 0 || profile.max <= row_split_limit)
     {
         return rocsparse_status_success;
     }
@@ -76,7 +78,12 @@ rocsparse_status rocsparse::csrmm_select_default_alg(rocsparse_operation        
 
     const int64_t longest_line_work = profile.max * static_cast<int64_t>(cu_count);
     const int64_t balanced_work     = s_imbalance_C * profile.nnz;
-    if(longest_line_work >= balanced_work)
+    // A row spanning at least eight 256-entry chunks can keep many waves
+    // busy. On gfx1250, splitting paid off at half a CU's average work
+    // for FP32 partials and for native FP32 atomic adds.
+    const bool chunked = chunk_long_rows && profile.max >= 2048
+                         && longest_line_work >= profile.nnz / 2 + profile.nnz % 2;
+    if(chunked || longest_line_work >= balanced_work)
     {
         // One line is long enough, relative to the device's parallelism, that
         // the row-split kernel would serialize on it. Switch to the non-zero

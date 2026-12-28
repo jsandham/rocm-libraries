@@ -26,7 +26,9 @@
 
 #include "csrmm/row_split/kernel_declarations.h"
 #include "csrmm_device_row_split.h"
+#include "csrmm_device_wave32.h"
 #include "rocsparse_common.h"
+#include "rocsparse_csrmm.hpp"
 
 namespace rocsparse
 {
@@ -161,7 +163,11 @@ namespace rocsparse
     {
         ROCSPARSE_ROUTINE_TRACE;
 
-        if(n <= 32)
+        // At width 32 all four eight-column panels are full. Use the register
+        // reduction below instead of staging these short row grids in LDS.
+        const bool use_panels = csrmm_wave32_types<I, J, A, B, T> && n == 32 && m <= 4096
+                                && batch_count_C == 1 && rocsparse::csrmm_use_gfx1250_tiles(handle);
+        if(n <= 32 && !use_panels)
         {
 #define CSRMMNN_DIM 256
 #define WF_SIZE 8
@@ -279,6 +285,220 @@ namespace rocsparse
         }
 
         return rocsparse_status_success;
+    }
+
+    // G x L x W: reduce G nonzeros in parallel, with L lanes each producing
+    // W consecutive columns. Return continue to use the generic row-split path.
+    template <typename C, typename Launch>
+    static rocsparse_status csrmm_dispatch_wave32(bool    column,
+                                                  bool    column_C,
+                                                  int32_t m,
+                                                  int32_t n,
+                                                  int32_t k,
+                                                  int32_t nnz,
+                                                  int64_t peak,
+                                                  Launch  launch)
+    {
+        const int64_t output_size = int64_t(m) * n;
+        const bool    short_rows  = nnz <= 16LL * m;
+        const bool regular = peak > 0 && (peak <= 8 || (peak <= 16 && 8LL * nnz >= 7 * peak * m));
+        if(column && !column_C && m > 4096)
+        {
+            // Spread row-major stores across columns. The generic kernel
+            // wins on small grids, short rows and very thin tails.
+            if(short_rows && n > 1 && n < 16)
+            {
+                return rocsparse_status_continue;
+            }
+            if(n >= 16)
+            {
+                // For short rows a scattered FP32 store costs more than
+                // the panel saves. Low precision halves that traffic.
+                const bool dense_rows = nnz >= 64LL * m;
+                if(8LL * k < m || (dense_rows && n >= 32 && (m <= 32768 || n % 8 == 1))
+                   || (!dense_rows && (n < 40 || std::is_same_v<C, float>)))
+                {
+                    return rocsparse_status_continue;
+                }
+                return n < 64 ? launch(csrmm_tile<4, 2, 4, true>{})
+                              : launch(csrmm_tile<4, 2, 8, true>{});
+            }
+        }
+        if(column)
+        {
+            if(m > 4096 && peak > 0 && 8LL * k >= m)
+            {
+                // A bound on the longest row lets us pack short rows into
+                // a wave without serializing the occasional long row.
+                if(regular)
+                {
+                    if(n >= 8)
+                    {
+                        return launch(csrmm_tile<1, 1, 8, true>{});
+                    }
+                    if(n >= 4)
+                    {
+                        return launch(csrmm_tile<1, 1, 4, true>{});
+                    }
+                }
+                if(n >= 8 && peak <= 32 && nnz < 6LL * m && (n % 8 == 0 || n % 8 >= 4))
+                {
+                    return launch(csrmm_tile<2, 1, 8, true>{});
+                }
+                if(n >= 32 && !short_rows && (peak <= 1024 || nnz > 32LL * m))
+                {
+                    return peak > 256 || nnz > 64LL * m ? launch(csrmm_tile<8, 1, 8, true>{})
+                                                        : launch(csrmm_tile<4, 1, 8, true>{});
+                }
+            }
+            // Column-major B is strided across the panel. For large grids of
+            // short rows keep the shared kernel instead of rereading the CSR.
+            if(n < 4)
+            {
+                if(m <= 1024)
+                {
+                    return launch(csrmm_tile<32, 1, 1, true>{});
+                }
+                if(n == 1 || m <= 4096 || nnz > 32LL * m)
+                {
+                    return launch(csrmm_tile<8, 1, 1, true>{});
+                }
+            }
+            else if(n < 32 && (m <= 2048 || !short_rows))
+            {
+                if(m <= 128 || (m <= 512 && !short_rows))
+                {
+                    return launch(csrmm_tile<32, 1, 4, true>{});
+                }
+                // Avoid rereading short rows for just one extra column or
+                // for a large rectangular B with limited cache reuse.
+                if(m >= 16384 && (k > 2LL * m || (nnz <= 48LL * m && (n % 4 == 1 || n <= 8))))
+                {
+                    return rocsparse_status_continue;
+                }
+                return short_rows ? launch(csrmm_tile<4, 1, 4, true>{})
+                                  : launch(csrmm_tile<8, 1, 4, true>{});
+            }
+            else if(n > 32 && n % 8 != 0)
+            {
+                if(!column_C && output_size > 32768 && (nnz < 128LL * m || m > 1024))
+                {
+                    return rocsparse_status_continue;
+                }
+                // Fuse the tail when a second launch or another traversal
+                // of a long row is costly. Aligned panels already launch once.
+                if(output_size <= 65536 || nnz > 64LL * m)
+                {
+                    if(short_rows && output_size > 32768)
+                    {
+                        return launch(csrmm_tile<4, 1, 8, true>{});
+                    }
+                    return launch(csrmm_tile<8, 1, 8, true>{});
+                }
+                if(output_size <= 131072)
+                {
+                    return launch(csrmm_tile<4, 1, 8, true>{});
+                }
+            }
+            return rocsparse_status_continue;
+        }
+
+        // For column-major C, trade panel width for coalescing across rows.
+        if(column_C && m >= 1024 && n >= 16)
+        {
+            if((m > 4096 && n >= 64) || (m > 2048 && regular))
+            {
+                return short_rows ? launch(csrmm_tile<1, 4, 8>{}) : launch(csrmm_tile<2, 4, 8>{});
+            }
+            if(n < 64 && n != 32)
+            {
+                return rocsparse_status_continue;
+            }
+        }
+
+        // With a tight bound on the row length the intermediate widths
+        // also benefit from sharing a wave across several complete rows.
+        if(m > 4096 && peak > 0 && peak <= 8 && n >= 16 && n <= 64)
+        {
+            return n <= 32 ? launch(csrmm_tile<1, 4, 8>{}) : launch(csrmm_tile<1, 8, 8>{});
+        }
+        // Small grids need more independent waves, not more columns per wave.
+        // For sparse rows, switch to a 32-column panel earlier to fill the lanes.
+        const bool few_rows
+            = m <= 128 || (m <= 512 && nnz > 32LL * m) || (m <= 1024 && peak >= 256);
+        if(few_rows || (m <= 4096 && (n >= 64 || n == 32)))
+        {
+            if(n < 8)
+            {
+                return launch(csrmm_tile<32, 1, 1>{});
+            }
+            if(output_size <= (short_rows ? 65536 : 131072))
+            {
+                return n % 8 == 0 ? launch(csrmm_tile<32, 1, 8, false, true>{})
+                                  : launch(csrmm_tile<32, 1, 8>{});
+            }
+            return n % 32 == 0 ? launch(csrmm_tile<8, 4, 8, false, true>{})
+                               : launch(csrmm_tile<8, 4, 8>{});
+        }
+
+        // Narrow outputs: pack multiple independent rows into each wave.
+        if(n == 1)
+        {
+            return m <= 1024 ? launch(csrmm_tile<32, 1, 1>{}) : launch(csrmm_tile<8, 1, 1>{});
+        }
+        if(n < 4)
+        {
+            return launch(csrmm_tile<4, 2, 2>{});
+        }
+        if(n <= 8)
+        {
+            return launch(csrmm_tile<4, 2, 4>{});
+        }
+        if(n <= 16)
+        {
+            if(n == 16 && nnz <= 32LL * m && m <= 65536)
+            {
+                return rocsparse_status_continue;
+            }
+            return launch(csrmm_tile<4, 2, 8>{});
+        }
+        // A nearly full final vector amortizes the extra reduction lanes.
+        if(m > 4096 && n < 32 && n % 8 >= 6 && nnz > 32LL * m && nnz <= 128LL * m)
+        {
+            return launch(csrmm_tile<4, 4, 8>{});
+        }
+        if(n < 64 && (n % 8 != 0 || n == 24))
+        {
+            // The generic exact-width kernels often beat an underfilled
+            // vector panel when the full output already fits a single tile.
+            const bool use_tile = (m <= 2048 || (m <= 4096 && n < 32)) && nnz >= 96LL * m;
+            return use_tile ? launch(csrmm_tile<8, 4, 8>{}) : rocsparse_status_continue;
+        }
+        if(n == 32)
+        {
+            return launch(csrmm_tile<4, 4, 8>{});
+        }
+        if(n <= 64)
+        {
+            return short_rows ? launch(csrmm_tile<2, 8, 8>{}) : launch(csrmm_tile<4, 8, 8>{});
+        }
+        // On wide outputs, trade reduction parallelism for reuse of CSR
+        // offsets and values. A very short row needs no cross-lane reduction.
+        // Use a 64-column tile if a single wide panel would be underfilled,
+        // or if the last 256-column panel would be at most a quarter full.
+        if(nnz <= 32LL * m && (n <= 192 || (n - 1) % 256 < 64))
+        {
+            return launch(csrmm_tile<1, 8, 8>{});
+        }
+        if(short_rows)
+        {
+            return launch(csrmm_tile<1, 32, 8>{});
+        }
+        if(nnz <= 32LL * m)
+        {
+            return launch(csrmm_tile<2, 16, 8>{});
+        }
+        return launch(csrmm_tile<2, 8, 8>{});
     }
 
     template <typename I, typename J, typename A, typename B, typename C, typename T>
@@ -786,7 +1006,8 @@ namespace rocsparse
                                               J                         batch_count_C,
                                               int64_t                   batch_stride_C,
                                               rocsparse_order           order_C,
-                                              bool                      force_conj_A)
+                                              bool                      force_conj_A,
+                                              int64_t                   max_row_nnz)
     {
         ROCSPARSE_ROUTINE_TRACE;
 
@@ -795,6 +1016,43 @@ namespace rocsparse
         // Run different csrmv kernels
         if(trans_A == rocsparse_operation_none)
         {
+            if constexpr(csrmm_wave32_types<I, J, A, B, T>)
+            {
+                if(batch_count_C == 1 && m > 0 && n > 0
+                   && rocsparse::csrmm_use_gfx1250_tiles(handle))
+                {
+                    auto launch = [&](auto config) -> rocsparse_status {
+                        return csrmm_wave32_launch<decltype(config)>(handle,
+                                                                     m,
+                                                                     n,
+                                                                     alpha_device_host,
+                                                                     csr_row_ptr,
+                                                                     csr_col_ind,
+                                                                     csr_val,
+                                                                     dense_B,
+                                                                     ldb,
+                                                                     beta_device_host,
+                                                                     dense_C,
+                                                                     ldc,
+                                                                     order_C,
+                                                                     descr->base);
+                    };
+                    const auto status
+                        = csrmm_dispatch_wave32<C>(rocsparse::csrmm_column_B(trans_B, order_B),
+                                                   order_C == rocsparse_order_column,
+                                                   m,
+                                                   n,
+                                                   k,
+                                                   nnz,
+                                                   max_row_nnz,
+                                                   launch);
+                    if(status != rocsparse_status_continue)
+                    {
+                        return status;
+                    }
+                }
+            }
+
             if((order_B == rocsparse_order_column && trans_B == rocsparse_operation_none)
                || (order_B == rocsparse_order_row && trans_B == rocsparse_operation_transpose)
                || (order_B == rocsparse_order_row
@@ -862,7 +1120,8 @@ namespace rocsparse
         JTYPE                     batch_count_C,                   \
         int64_t                   batch_stride_C,                  \
         rocsparse_order           order_C,                         \
-        bool                      force_conj_A)
+        bool                      force_conj_A,                    \
+        int64_t                   max_row_nnz)
 
 // Uniform precisions
 INSTANTIATE(float, int32_t, int32_t, float, float, float);
