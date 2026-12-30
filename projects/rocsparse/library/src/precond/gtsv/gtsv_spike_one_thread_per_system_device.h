@@ -71,31 +71,29 @@ namespace rocsparse
         }
     }
 
-    template <uint32_t BLOCKSIZE, uint32_t BLOCKDIM, typename T>
-    ROCSPARSE_KERNEL(BLOCKSIZE)
-    void solve_one_thread_per_system_kernel(int m,
-                                            int n,
-                                            const T* __restrict__ lower,
-                                            const T* __restrict__ main,
-                                            const T* __restrict__ upper,
-                                            T* __restrict__ rhs)
+    template <uint32_t BLOCKDIM, typename T>
+    struct gtsv_small_factors
     {
-        static_assert(BLOCKDIM >= 2);
-        static_assert(BLOCKDIM <= BLOCKSIZE);
+        static_assert(BLOCKDIM <= 64);
+        T        inv[BLOCKDIM]; // Reciprocal of the pivot or its determinant.
+        T        diag[BLOCKDIM];
+        T        mt[BLOCKDIM];
+        uint64_t pivots; // Bit k marks the first row of a 2x2 pivot.
+    };
 
-        const int gid = BLOCKSIZE * blockIdx.x + threadIdx.x;
-
-        if(gid >= n)
-        {
-            return;
-        }
-
-        T mt[BLOCKDIM];
-
-        pivot_mask<BLOCKDIM> pivot{};
-
-        int k  = 0;
-        T   bk = main[k];
+    // Factor once, apply cached factors, or do both in one pass for small batches.
+    template <bool FACTOR, bool SOLVE, uint32_t BLOCKDIM, typename T>
+    ROCSPARSE_DEVICE_ILF void solve_one_thread_per_system_device(int      m,
+                                                                 const T* lower,
+                                                                 const T* main,
+                                                                 const T* upper,
+                                                                 gtsv_small_factors<BLOCKDIM, T>& f,
+                                                                 T* rhs)
+    {
+        uint64_t pivots = FACTOR ? 0 : f.pivots;
+        int      k      = 0;
+        T        bk     = main[0];
+        T        next   = SOLVE ? rhs[0] : T(0);
 
         while(k < m)
         {
@@ -105,98 +103,208 @@ namespace rocsparse
             T ak_1 = (k < (m - 1)) ? lower[k + 1] : static_cast<T>(0);
             T ak_2 = (k < (m - 2)) ? lower[k + 2] : static_cast<T>(0);
 
-            // decide whether we should use 1x1 or 2x2 pivoting using Bunch-Kaufman
-            // pivoting criteria
-            const bool use_1x1_pivot = bunch_kaufman_criterion(ak_1, ak_2, bk, bk_1, ck, ck_1);
+            const bool use_1x1_pivot
+                = FACTOR ? (k == m - 1 || bunch_kaufman_criterion(ak_1, ak_2, bk, bk_1, ck, ck_1))
+                         : ((pivots >> k) & 1) == 0;
 
             // 1x1 pivoting
-            if(use_1x1_pivot || k == (m - 1))
+            if(use_1x1_pivot)
             {
-                const T inv_bk = static_cast<T>(1) / bk;
+                const T inv_bk = FACTOR ? static_cast<T>(1) / bk : f.inv[k];
 
-                mt[k] = ck * inv_bk;
-
-                pivot.set_pivoting_to_1x1(k);
-
-                // L * B * x = y
-                const T rhsk = rhs[n * k + gid] * inv_bk;
-
-                rhs[n * k + gid] = rhsk;
-
-                if(k < (m - 1))
+                if constexpr(FACTOR)
                 {
-                    rhs[n * (k + 1) + gid] += -(ak_1 * rhsk);
-
-                    bk_1 = bk_1 - ak_1 * ck * inv_bk;
+                    if(threadIdx.x == 0)
+                    {
+                        f.mt[k] = ck * inv_bk;
+                    }
+                    if constexpr(!SOLVE)
+                    {
+                        f.inv[k] = inv_bk;
+                    }
+                    bk = bk_1 - ak_1 * ck * inv_bk;
                 }
-
-                bk = bk_1;
-
+                if constexpr(SOLVE)
+                {
+                    rhs[k] = next * inv_bk;
+                    if(k < m - 1)
+                    {
+                        next = rhs[k + 1] - lower[k + 1] * rhs[k];
+                    }
+                }
                 k += 1;
             }
             else
             {
-                const T det = static_cast<T>(1) / (bk * bk_1 - ak_1 * ck);
-
-                mt[k] = -ck * ck_1 * det;
-
-                pivot.set_pivoting_to2x2(k);
-
-                if(k < (m - 1))
+                if constexpr(!FACTOR)
                 {
-                    mt[k + 1] = bk * ck_1 * det;
-
-                    pivot.set_pivoting_to2x2(k + 1);
+                    bk = f.diag[k];
                 }
+                const T det = FACTOR ? static_cast<T>(1) / (bk * bk_1 - ak_1 * ck) : f.inv[k];
 
-                T bk_2 = static_cast<T>(0);
-
-                // L * B * x = y
-                const T rhsk   = rhs[n * k + gid] * det;
-                const T rhsk_1 = rhs[n * (k + 1) + gid] * det;
-
-                rhs[n * k + gid]       = (bk_1 * rhsk - ck * rhsk_1);
-                rhs[n * (k + 1) + gid] = (-ak_1 * rhsk + bk * rhsk_1);
-
-                if(k < (m - 2))
+                if constexpr(FACTOR)
                 {
-                    rhs[n * (k + 2) + gid] += -(-ak_1 * ak_2 * rhsk + ak_2 * bk * rhsk_1);
-
-                    bk_2 = main[k + 2];
-                    bk_2 = bk_2 - ak_2 * bk * ck_1 * det;
+                    pivots |= uint64_t(1) << k;
+                    if(threadIdx.x == 0)
+                    {
+                        f.mt[k]     = -ck * ck_1 * det;
+                        f.mt[k + 1] = bk * ck_1 * det;
+                    }
+                    if constexpr(!SOLVE)
+                    {
+                        f.inv[k]  = det;
+                        f.diag[k] = bk;
+                    }
                 }
-
-                bk = bk_2;
+                if constexpr(SOLVE)
+                {
+                    const T rhsk   = next * det;
+                    const T rhsk_1 = rhs[k + 1] * det;
+                    rhs[k]         = bk_1 * rhsk - ck * rhsk_1;
+                    rhs[k + 1]     = -ak_1 * rhsk + bk * rhsk_1;
+                    if(k < m - 2)
+                    {
+                        const T a = lower[k + 2];
+                        next      = rhs[k + 2] - (-ak_1 * a * rhsk + a * bk * rhsk_1);
+                    }
+                }
+                if(FACTOR && k < m - 2)
+                {
+                    bk = main[k + 2] - ak_2 * bk * ck_1 * det;
+                }
                 k += 2;
             }
         }
 
-        assert(k == m);
-        // at this point k = m. Could just set k = m - 1 here
-        k--;
+        if constexpr(!SOLVE)
+        {
+            f.pivots = pivots;
+            return;
+        }
+        if constexpr(FACTOR && SOLVE)
+        {
+            // Only thread zero wrote the shared backward coefficients.
+            __syncthreads();
+        }
 
-        k -= pivot.get_pivoting(k);
-
-        // backward solve (M^T * rhs = rhs)
+        // Skip the last pivot. Both rows of a 2x2 pivot use the same next value.
+        k    = m - 2 - int((pivots >> (m - 2)) & 1);
+        next = rhs[k + 1];
         while(k >= 0)
         {
-            if(pivot.get_pivoting(k) == 1)
+            T value = rhs[k] - f.mt[k] * next;
+            rhs[k]  = value;
+            if(k > 0 && ((pivots >> (k - 1)) & 1))
             {
-                const T tmp = mt[k];
-
-                rhs[n * k + gid] += -tmp * rhs[n * (k + 1) + gid];
-
-                k -= 1;
+                --k;
+                value  = rhs[k] - f.mt[k] * next;
+                rhs[k] = value;
             }
-            else
+            next = value;
+            --k;
+        }
+    }
+
+    template <uint32_t BLOCKDIM, typename T>
+    ROCSPARSE_KERNEL(64)
+    void gtsv_small_factor_kernel(
+        int m, const T* dl, const T* d, const T* du, gtsv_small_factors<BLOCKDIM, T>* factors)
+    {
+        __shared__ T lower[BLOCKDIM], main[BLOCKDIM], upper[BLOCKDIM];
+        const int    tid = threadIdx.x;
+        if(tid < m)
+        {
+            lower[tid] = dl[tid];
+            main[tid]  = d[tid];
+            upper[tid] = du[tid];
+            // The solve loads whole rows, including unused slots of 2x2 pivots.
+            factors->inv[tid]  = T(0);
+            factors->diag[tid] = T(0);
+        }
+        __syncthreads();
+        if(tid == 0)
+        {
+            solve_one_thread_per_system_device<true, false>(
+                m, lower, main, upper, *factors, static_cast<T*>(nullptr));
+        }
+    }
+
+    template <uint32_t BLOCKSIZE, uint32_t BLOCKDIM, bool FUSED, typename T>
+    ROCSPARSE_KERNEL(BLOCKSIZE)
+    void gtsv_small_rhs_kernel(int                                    m,
+                               int                                    n,
+                               int                                    ldb,
+                               const T*                               dl,
+                               const T*                               d,
+                               const T*                               du,
+                               const gtsv_small_factors<BLOCKDIM, T>* factors,
+                               T*                                     B)
+    {
+        __shared__ T lower[BLOCKDIM], main[BLOCKDIM], upper[BLOCKDIM];
+        __shared__ gtsv_small_factors<BLOCKDIM, T> f;
+        __shared__ T                               tile[BLOCKSIZE][BLOCKDIM + 1];
+
+        const int tid = threadIdx.x;
+        for(int i = tid; i < BLOCKDIM; i += BLOCKSIZE)
+        {
+            lower[i] = i < m ? dl[i] : T(0);
+            main[i]  = i < m ? d[i] : T(1);
+            upper[i] = i < m ? du[i] : T(0);
+            if constexpr(!FUSED)
             {
-                const T tmp1 = mt[k];
-                const T tmp2 = mt[k - 1];
+                f.inv[i]  = i < m ? factors->inv[i] : T(1);
+                f.diag[i] = i < m ? factors->diag[i] : T(0);
+                f.mt[i]   = i < m ? factors->mt[i] : T(0);
+            }
+        }
+        if(!FUSED && tid == 0)
+        {
+            f.pivots = factors->pivots;
+        }
 
-                rhs[n * k + gid] += -tmp1 * rhs[n * (k + 1) + gid];
-                rhs[n * (k - 1) + gid] += -tmp2 * rhs[n * (k + 1) + gid];
+        // Coalesced transfers, one column per thread during the solve. Keep
+        // the entire last block active through the shared-memory barriers.
+        const int first = blockIdx.x * BLOCKSIZE;
+#pragma unroll
+        for(int i = 0; i < BLOCKDIM; ++i)
+        {
+            const int col  = (tid + i * BLOCKSIZE) / BLOCKDIM;
+            const int row  = (tid + i * BLOCKSIZE) % BLOCKDIM;
+            tile[col][row] = first + col < n && row < m
+                                 ? B[static_cast<int64_t>(first + col) * ldb + row]
+                                 : T(0);
+        }
+        __syncthreads();
 
-                k -= 2;
+        T* rhs = tile[tid];
+        if(!FUSED && f.pivots == 0)
+        {
+            // Identity padding lets the all-1x1 path stay in registers.
+            T x[BLOCKDIM];
+            x[0] = rhs[0] * f.inv[0];
+#pragma unroll
+            for(int i = 1; i < BLOCKDIM; ++i)
+                x[i] = (rhs[i] - lower[i] * x[i - 1]) * f.inv[i];
+#pragma unroll
+            for(int i = BLOCKDIM - 2; i >= 0; --i)
+                x[i] -= f.mt[i] * x[i + 1];
+#pragma unroll
+            for(int i = 0; i < BLOCKDIM; ++i)
+                rhs[i] = x[i];
+        }
+        else
+        {
+            solve_one_thread_per_system_device<FUSED, true>(m, lower, main, upper, f, rhs);
+        }
+        __syncthreads();
+#pragma unroll
+        for(int i = 0; i < BLOCKDIM; ++i)
+        {
+            const int col = (tid + i * BLOCKSIZE) / BLOCKDIM;
+            const int row = (tid + i * BLOCKSIZE) % BLOCKDIM;
+            if(first + col < n && row < m)
+            {
+                B[static_cast<int64_t>(first + col) * ldb + row] = tile[col][row];
             }
         }
     }

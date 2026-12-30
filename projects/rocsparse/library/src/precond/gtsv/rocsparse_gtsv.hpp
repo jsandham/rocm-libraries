@@ -1,6 +1,6 @@
 /*! \file */
 /* ************************************************************************
- * Copyright (C) 2021-2025 Advanced Micro Devices, Inc. All rights Reserved.
+ * Copyright (C) 2021-2026 Advanced Micro Devices, Inc. All rights Reserved.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -42,13 +42,18 @@ namespace rocsparse
     template <typename T>
     struct gtsv_buffer_data
     {
-        // Each level keeps two interface rows per BLOCKDIM-row partition. Recursion
-        // stops once the reduced system has at most 1024 rows and hands it to the
-        // small solver, so six levels cover any m whose padded length fits in a
-        // 32-bit int.
+        // Each level keeps two interface rows per BLOCKDIM-row partition until
+        // the reduced system fits the small solver. Six levels cover any m
+        // whose padded length fits in a 32-bit int.
         static constexpr int MAX_RECURSION_LEVELS = 6;
 
-        static constexpr int BLOCKDIM = 32;
+        static constexpr int BLOCKDIM               = 32;
+        static constexpr int SINGLE_THREAD_MAX_ROWS = 64;
+        static constexpr int SMALL_MAX_ROWS         = 16384;
+
+        // Double the base partition length for complex double to limit RHS
+        // shared memory. The 16384-row kernel doubles it for all types.
+        static constexpr int FUSED_BLOCKDIM = sizeof(T) == 16 ? 16 : 8;
 
         T* dl_pad[MAX_RECURSION_LEVELS];
         T* d_pad[MAX_RECURSION_LEVELS];

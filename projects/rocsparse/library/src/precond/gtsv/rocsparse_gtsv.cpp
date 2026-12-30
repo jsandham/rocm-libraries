@@ -89,22 +89,22 @@ rocsparse_status rocsparse::gtsv_buffer_size_template(rocsparse_handle handle,
         *buffer_size += align_size<T>(m_pad); // dl_pad
         *buffer_size += align_size<T>(m_pad); // d_pad
         *buffer_size += align_size<T>(m_pad); // du_pad
-        *buffer_size += align_size<T>(m_pad * n); // B_pad
+        *buffer_size += align_size<T>(static_cast<size_t>(m_pad) * n); // B_pad
         *buffer_size += align_size<T>(m_pad); // w_pad
         *buffer_size += align_size<T>(m_pad); // v_pad
         *buffer_size += align_size<T>(m_pad); // mt_pad
 
-        const int S_size = 2 * m_pad / BLOCKDIM;
+        const int S_size = 2 * (m_pad / BLOCKDIM);
 
         *buffer_size += align_size<T>(S_size); // sl
         *buffer_size += align_size<T>(S_size); // s
         *buffer_size += align_size<T>(S_size); // su
-        *buffer_size += align_size<T>(S_size * n); // sB
+        *buffer_size += align_size<T>(static_cast<size_t>(S_size) * n); // sB
 
         // scratch
-        *buffer_size += align_size<T>(32 * 32 * 8 + 2 * 32 * 6);
+        *buffer_size += align_size<T>(gtsv_buffer_data<T>::SMALL_MAX_ROWS * 8);
         // mask
-        *buffer_size += align_size<int>(32 * 2);
+        *buffer_size += align_size<int>(1024);
 
         current_m = S_size;
     }
@@ -176,7 +176,7 @@ rocsparse_status rocsparse::gtsv_template(rocsparse_handle handle,
         data.du_pad[level] = reinterpret_cast<T*>(ptr);
         ptr += align_size<T>(m_pad);
         data.B_pad[level] = reinterpret_cast<T*>(ptr);
-        ptr += align_size<T>(m_pad * n);
+        ptr += align_size<T>(static_cast<size_t>(m_pad) * n);
         data.w_pad[level] = reinterpret_cast<T*>(ptr);
         ptr += align_size<T>(m_pad);
         data.v_pad[level] = reinterpret_cast<T*>(ptr);
@@ -184,7 +184,7 @@ rocsparse_status rocsparse::gtsv_template(rocsparse_handle handle,
         data.mt_pad[level] = reinterpret_cast<T*>(ptr);
         ptr += align_size<T>(m_pad);
 
-        const int S_size = 2 * m_pad / BLOCKDIM;
+        const int S_size = 2 * (m_pad / BLOCKDIM);
 
         data.sl[level] = reinterpret_cast<T*>(ptr);
         ptr += align_size<T>(S_size);
@@ -193,17 +193,17 @@ rocsparse_status rocsparse::gtsv_template(rocsparse_handle handle,
         data.su[level] = reinterpret_cast<T*>(ptr);
         ptr += align_size<T>(S_size);
         data.sB[level] = reinterpret_cast<T*>(ptr);
-        ptr += align_size<T>(S_size * n);
+        ptr += align_size<T>(static_cast<size_t>(S_size) * n);
 
         data.scratch[level] = reinterpret_cast<T*>(ptr);
-        ptr += align_size<T>(32 * 32 * 8 + 2 * 32 * 6);
+        ptr += align_size<T>(gtsv_buffer_data<T>::SMALL_MAX_ROWS * 8);
         data.mask[level] = reinterpret_cast<int*>(ptr);
-        ptr += align_size<int>(32 * 2);
+        ptr += align_size<int>(1024);
 
         current_m = S_size;
     }
 
-    if(m <= 1024)
+    if(m <= gtsv_buffer_data<T>::SMALL_MAX_ROWS)
     {
         RETURN_IF_ROCSPARSE_ERROR((gtsv_spike_solver_small_template<T>(handle,
                                                                        m,

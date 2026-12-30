@@ -127,9 +127,71 @@ namespace rocsparse
                                                                            const T* __restrict__ du,
                                                                            T* __restrict__ B,
                                                                            T* B_pad,
-                                                                           T* mt)
+                                                                           T* mt,
+                                                                           T* scratch)
     {
         ROCSPARSE_ROUTINE_TRACE;
+
+        // Limit the shared RHS tile to 32 KiB before padding.
+        constexpr int threads     = std::min<size_t>(128, (32 * 1024) / (BLOCKDIM * sizeof(T)));
+        constexpr int small_batch = 1024;
+        const int     blocks      = (n - 1) / threads + 1;
+
+        static_assert(sizeof(gtsv_small_factors<BLOCKDIM, T>)
+                      <= sizeof(T) * gtsv_buffer_data<T>::SMALL_MAX_ROWS * 8);
+        auto* factors = reinterpret_cast<gtsv_small_factors<BLOCKDIM, T>*>(scratch);
+
+        // For 8-byte values, fusing also avoids the cost of replaying long pivot sequences.
+        if constexpr(BLOCKDIM <= 16 || (BLOCKDIM == 64 && sizeof(T) == 8))
+        {
+            if(n <= small_batch && (m <= 16 || m >= 48))
+            {
+                RETURN_IF_HIPLAUNCHKERNELGGL_ERROR((gtsv_small_rhs_kernel<threads, BLOCKDIM, true>),
+                                                   blocks,
+                                                   threads,
+                                                   0,
+                                                   handle->stream,
+                                                   m,
+                                                   n,
+                                                   ldb,
+                                                   dl,
+                                                   d,
+                                                   du,
+                                                   factors,
+                                                   B);
+                return rocsparse_status_success;
+            }
+        }
+
+        // For large 33-64 row batches, double and complex float still benefit
+        // from the global transpose. Otherwise reuse one factorization across RHS.
+        if(sizeof(T) != 8 || BLOCKDIM <= 32 || n <= small_batch)
+        {
+            RETURN_IF_HIPLAUNCHKERNELGGL_ERROR((gtsv_small_factor_kernel<BLOCKDIM>),
+                                               1,
+                                               64,
+                                               0,
+                                               handle->stream,
+                                               m,
+                                               dl,
+                                               d,
+                                               du,
+                                               factors);
+            RETURN_IF_HIPLAUNCHKERNELGGL_ERROR((gtsv_small_rhs_kernel<threads, BLOCKDIM, false>),
+                                               blocks,
+                                               threads,
+                                               0,
+                                               handle->stream,
+                                               m,
+                                               n,
+                                               ldb,
+                                               dl,
+                                               d,
+                                               du,
+                                               factors,
+                                               B);
+            return rocsparse_status_success;
+        }
 
         // B is m by n with leading dimension ldb. The solve works on the transpose,
         // packed with leading dimension n, then the result is written back with ldb.
@@ -158,19 +220,12 @@ namespace rocsparse
                                                     T* __restrict__ w,
                                                     T* __restrict__ v,
                                                     T* __restrict__ mt,
-                                                    int* __restrict__ pivot_mask,
-                                                    T* __restrict__ s_coeff1,
-                                                    T* __restrict__ s_coeff2,
-                                                    T* __restrict__ s_coeff3,
-                                                    T* __restrict__ s_coeff4,
-                                                    T* __restrict__ s_coeff5,
-                                                    T* __restrict__ s_mt,
-                                                    int* __restrict__ s_pivot_mask)
+                                                    int* __restrict__ pivot_mask)
     {
         RETURN_IF_HIPLAUNCHKERNELGGL_ERROR(
             (rocsparse::solve_fused_wvmt_kernel<BLOCKSIZE, BLOCKDIM>),
-            1,
-            BLOCKSIZE,
+            BLOCKSIZE / GTSV_FACTOR_THREADS,
+            GTSV_FACTOR_THREADS,
             0,
             handle->stream,
             m,
@@ -185,14 +240,7 @@ namespace rocsparse
             w,
             v,
             mt,
-            pivot_mask,
-            s_coeff1,
-            s_coeff2,
-            s_coeff3,
-            s_coeff4,
-            s_coeff5,
-            s_mt,
-            s_pivot_mask);
+            pivot_mask);
         return rocsparse_status_success;
     }
 
@@ -210,13 +258,6 @@ namespace rocsparse
                                                    const T* __restrict__ v,
                                                    const T* __restrict__ mt,
                                                    const int* __restrict__ mask,
-                                                   const T* __restrict__ s_coeff1,
-                                                   const T* __restrict__ s_coeff2,
-                                                   const T* __restrict__ s_coeff3,
-                                                   const T* __restrict__ s_coeff4,
-                                                   const T* __restrict__ s_coeff5,
-                                                   const T* __restrict__ s_mt,
-                                                   const int* __restrict__ s_mask,
                                                    T* __restrict__ B)
     {
         RETURN_IF_HIPLAUNCHKERNELGGL_ERROR(
@@ -236,23 +277,19 @@ namespace rocsparse
             v,
             mt,
             mask,
-            s_coeff1,
-            s_coeff2,
-            s_coeff3,
-            s_coeff4,
-            s_coeff5,
-            s_mt,
-            s_mask,
             B);
         return rocsparse_status_success;
     }
 
-    template <uint32_t BLOCKDIM, typename T>
+    template <uint32_t BLOCKSIZE, uint32_t BLOCKDIM, typename T>
     static constexpr uint32_t fused_ncols()
     {
-        if(BLOCKDIM >= 32)
+        if(BLOCKSIZE > 32)
         {
-            return 2;
+            // Larger systems process 16 bytes of RHS columns per row per thread.
+            // The 8192- and 16384-row kernels use 48 KiB of LDS for float and
+            // complex double, and 64 KiB for double and complex float.
+            return 16 / sizeof(T);
         }
         if(BLOCKDIM >= 16)
         {
@@ -277,6 +314,8 @@ namespace rocsparse
                                                            T* __restrict__ scratch,
                                                            int* __restrict__ mask)
     {
+        static_assert(BLOCKSIZE <= 1024);
+
         T* coeff1 = scratch + 0 * BLOCKSIZE * BLOCKDIM;
         T* coeff2 = scratch + 1 * BLOCKSIZE * BLOCKDIM;
         T* coeff3 = scratch + 2 * BLOCKSIZE * BLOCKDIM;
@@ -286,22 +325,11 @@ namespace rocsparse
         T* v      = scratch + 6 * BLOCKSIZE * BLOCKDIM;
         T* mt     = scratch + 7 * BLOCKSIZE * BLOCKDIM;
 
-        constexpr int S_SIZE = 2 * BLOCKSIZE;
-
-        T* s_coeff1 = scratch + 8 * BLOCKSIZE * BLOCKDIM + 0 * S_SIZE;
-        T* s_coeff2 = scratch + 8 * BLOCKSIZE * BLOCKDIM + 1 * S_SIZE;
-        T* s_coeff3 = scratch + 8 * BLOCKSIZE * BLOCKDIM + 2 * S_SIZE;
-        T* s_coeff4 = scratch + 8 * BLOCKSIZE * BLOCKDIM + 3 * S_SIZE;
-        T* s_coeff5 = scratch + 8 * BLOCKSIZE * BLOCKDIM + 4 * S_SIZE;
-        T* s_mt     = scratch + 8 * BLOCKSIZE * BLOCKDIM + 5 * S_SIZE;
-
-        int* s_mask = mask + 32;
-
         RETURN_IF_HIP_ERROR(hipMemsetAsync(w, 0, sizeof(T) * BLOCKSIZE * BLOCKDIM, handle->stream));
         RETURN_IF_HIP_ERROR(hipMemsetAsync(v, 0, sizeof(T) * BLOCKSIZE * BLOCKDIM, handle->stream));
         // RETURN_IF_HIP_ERROR(hipMemsetAsync(scratch, 0, sizeof(T) * 8 * BLOCKSIZE * BLOCKDIM, handle->stream));
 
-        constexpr rocsparse_int NCOLS = fused_ncols<BLOCKDIM, T>();
+        constexpr rocsparse_int NCOLS = fused_ncols<BLOCKSIZE, BLOCKDIM, T>();
 
         RETURN_IF_ROCSPARSE_ERROR((launch_solve_fused_wvmt<BLOCKSIZE, BLOCKDIM>(handle,
                                                                                 m,
@@ -316,14 +344,7 @@ namespace rocsparse
                                                                                 w,
                                                                                 v,
                                                                                 mt,
-                                                                                mask,
-                                                                                s_coeff1,
-                                                                                s_coeff2,
-                                                                                s_coeff3,
-                                                                                s_coeff4,
-                                                                                s_coeff5,
-                                                                                s_mt,
-                                                                                s_mask)));
+                                                                                mask)));
 
         if(n < 500)
         {
@@ -342,13 +363,6 @@ namespace rocsparse
                                                                                       v,
                                                                                       mt,
                                                                                       mask,
-                                                                                      s_coeff1,
-                                                                                      s_coeff2,
-                                                                                      s_coeff3,
-                                                                                      s_coeff4,
-                                                                                      s_coeff5,
-                                                                                      s_mt,
-                                                                                      s_mask,
                                                                                       B)));
         }
         else
@@ -369,39 +383,24 @@ namespace rocsparse
                                                                                           v,
                                                                                           mt,
                                                                                           mask,
-                                                                                          s_coeff1,
-                                                                                          s_coeff2,
-                                                                                          s_coeff3,
-                                                                                          s_coeff4,
-                                                                                          s_coeff5,
-                                                                                          s_mt,
-                                                                                          s_mask,
                                                                                           B)));
 
             if(remainder > 0)
             {
-                RETURN_IF_ROCSPARSE_ERROR(
-                    (launch_solve_rhs_fused<BLOCKSIZE, BLOCKDIM, 1>(handle,
-                                                                    m,
-                                                                    remainder,
-                                                                    ldb,
-                                                                    coeff1,
-                                                                    coeff2,
-                                                                    coeff3,
-                                                                    coeff4,
-                                                                    coeff5,
-                                                                    w,
-                                                                    v,
-                                                                    mt,
-                                                                    mask,
-                                                                    s_coeff1,
-                                                                    s_coeff2,
-                                                                    s_coeff3,
-                                                                    s_coeff4,
-                                                                    s_coeff5,
-                                                                    s_mt,
-                                                                    s_mask,
-                                                                    B + ldb * nn)));
+                RETURN_IF_ROCSPARSE_ERROR((launch_solve_rhs_fused<BLOCKSIZE, BLOCKDIM, 1>(handle,
+                                                                                          m,
+                                                                                          remainder,
+                                                                                          ldb,
+                                                                                          coeff1,
+                                                                                          coeff2,
+                                                                                          coeff3,
+                                                                                          coeff4,
+                                                                                          coeff5,
+                                                                                          w,
+                                                                                          v,
+                                                                                          mt,
+                                                                                          mask,
+                                                                                          B + static_cast<int64_t>(ldb) * nn)));
             }
         }
         return rocsparse_status_success;
@@ -437,6 +436,7 @@ rocsparse_status rocsparse::gtsv_spike_solver_small_template(rocsparse_handle ha
                                                   const T*,
                                                   T*,
                                                   T*,
+                                                  T*,
                                                   T*);
 
     using solve_fused_launch_ptr = rocsparse_status (*)(rocsparse_handle,
@@ -458,20 +458,26 @@ rocsparse_status rocsparse::gtsv_spike_solver_small_template(rocsparse_handle ha
         {64, tridiagonal_spike_solver_one_thread_per_system<256, 64>},
     };
 
+    constexpr uint32_t DIM = gtsv_buffer_data<T>::FUSED_BLOCKDIM;
+
     static const std::map<rocsparse_int, solve_fused_launch_ptr> solve_fused_dispatch = {
         {128, tridiagonal_spike_solver_fused<32, 4>},
         {256, tridiagonal_spike_solver_fused<32, 8>},
         {512, tridiagonal_spike_solver_fused<32, 16>},
-        {1024, tridiagonal_spike_solver_fused<32, 32>},
+        {1024, tridiagonal_spike_solver_fused<1024 / DIM, DIM>},
+        {2048, tridiagonal_spike_solver_fused<2048 / DIM, DIM>},
+        {4096, tridiagonal_spike_solver_fused<4096 / DIM, DIM>},
+        {8192, tridiagonal_spike_solver_fused<8192 / DIM, DIM>},
+        {16384, tridiagonal_spike_solver_fused<8192 / DIM, 2 * DIM>},
     };
 
-    if(m <= 64)
+    if(m <= gtsv_buffer_data<T>::SINGLE_THREAD_MAX_ROWS)
     {
         auto dispatch_it = solve_dispatch.lower_bound(m);
         if(dispatch_it != solve_dispatch.end())
         {
-            RETURN_IF_ROCSPARSE_ERROR(
-                dispatch_it->second(handle, m, n, ldb, dl, d, du, B, B_pad[level], mt_pad[level]));
+            RETURN_IF_ROCSPARSE_ERROR(dispatch_it->second(
+                handle, m, n, ldb, dl, d, du, B, B_pad[level], mt_pad[level], scratch[level]));
         }
         else
         {

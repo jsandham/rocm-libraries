@@ -561,7 +561,7 @@ rocsparse_status rocsparse::gtsv_spike_solver_template(rocsparse_handle handle,
 
     const int m_pad = pad_to_blockdim(m, BLOCKDIM);
 
-    const int s_size = 2 * m_pad / BLOCKDIM;
+    const int s_size = 2 * (m_pad / BLOCKDIM);
 
     // Transpose tile shape: partitions per block and threads per block
     static constexpr uint32_t MARSHAL_PARTITIONS = 32;
@@ -606,11 +606,9 @@ rocsparse_status rocsparse::gtsv_spike_solver_template(rocsparse_handle handle,
                                                                          su[level],
                                                                          sB[level])));
 
-    if(s_size <= 1024)
+    if(s_size <= gtsv_buffer_data<T>::SMALL_MAX_ROWS)
     {
-        // The reduced system is solved in place. Each level has its own scratch
-        // and mask. This size takes the fused small kernels, which write those
-        // and do not write the current level's B_pad.
+        // The fused leaf solves sB in place without overwriting this level's B_pad.
         RETURN_IF_ROCSPARSE_ERROR((gtsv_spike_solver_small_template<T>(handle,
                                                                        s_size,
                                                                        n,
