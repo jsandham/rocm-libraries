@@ -15732,7 +15732,25 @@ class KernelWriterAssembly(KernelWriter):
           if kernel["ProblemType"]["Sparse"] and not kernel["DirectToVgprSparseMetadata"]:
             idxM     = idxB if kernel["ProblemType"]["Sparse"] == 2 else idxA
             m_new    = idxM * (self.states.numReadsIterCoalescedMetadata * vgprPerInputM if not kernel["enableLDSTrMetadata"] else ceil(self.states.numReadsIterCoalescedMetadata * vgprPerInputM / 2) * 2)
-            mStr     = "ValuMetadata_X%u_I%u+%u+%u+%u" % (vgprBufferM_new, iuiM_new, m_new, vgprBufferM_new_offset, iuiM_new_offset)
+            vgprBufferM = vgprBufferM_new
+            vgprBufferM_offset = vgprBufferM_new_offset
+            iuiM_offset = iuiM_new_offset
+            if kernel["widerLDSTrMetadata"] and not tail:
+              # One ds_load_tr8_b64 on iteration 2*p covers both 2*p (low VGPR) and 2*p+1
+              # (high VGPR), and the odd iteration issues no read of its own. Address that
+              # high VGPR in place rather than copying it over with a v_mov: the copy costs a
+              # VALU slot plus an s_wait_alu depctr_va_vdst(0) right inside the MFMA stream,
+              # which on MFMA-dense wave tiles costs more than the ds_load it saves.
+              # The buffer advances once per PAIR -- must match KernelWriter.metadataBufferIdx,
+              # or the prefetch for the next pair overwrites the high VGPR before it is read.
+              # unrollLoopIdx is the emitted unrolled-loop copy (lc; 0 in the NGLL/NLL, which
+              # is also what their metadata read passes); the buffer walks with it so the
+              # rotation closes over the copies (KernelWriter.metadataPairBuffers).
+              mPair = self.metadataPairBuffer(kernel, u, unrollLoopIdx)
+              vgprBufferM = (mPair // self.states.numIterPerCoalescedReadMetadata) * self.states.numIterPerCoalescedReadMetadata
+              vgprBufferM_offset = mPair % self.states.numIterPerCoalescedReadMetadata * kernel["InnerUnroll"] * vgprPerInputM
+              iuiM_offset += (u % 2)
+            mStr     = "ValuMetadata_X%u_I%u+%u+%u+%u" % (vgprBufferM, iuiM_new, m_new, vgprBufferM_offset, iuiM_offset)
             mStr     = vgpr(mStr, vgprPerInputM)
 
           if kernel["ProblemType"]["DataType"].isComplex():
@@ -19941,7 +19959,7 @@ class KernelWriterAssembly(KernelWriter):
   # uIdx - Unroll Idx
   # epsi = expand pointer swap index. Only used for PAP
   ##############################################################################
-  def localReadDo(self, kernel, bufferIdx, iui, epsi, tP):
+  def localReadDo(self, kernel, bufferIdx, iui, epsi, tP, iterIdx=0):
 
     if _scaffoldRecordsReads(self):
       if self.do["LocalRead%s" % tP["tensorChar"]]:
@@ -19962,7 +19980,7 @@ class KernelWriterAssembly(KernelWriter):
       # dispatched names, so it stays rocisa. The subtile local-read path uses a
       # separate emitter and never reaches here, so it is unaffected.
       with logical_region("localRead%s" % tP["tensorChar"]):
-        return component(self, kernel, bufferIdx, iui, epsi, tP)
+        return component(self, kernel, bufferIdx, iui, epsi, tP, iterIdx)
 
   ##############################################################################
   # Save the local read pointers, for example when creating a duplicated
@@ -20873,7 +20891,7 @@ class KernelWriterAssembly(KernelWriter):
       self.argLoader.setOffset(argOffset) # Restore offset
     return module, definedNames
 
-  def buildSubtileFusedStore(self, kernel, tPA, tPB):
+  def buildSubtileFusedStore(self, kernel, tPA, tPB, *, allowStoreInitHoist):
     """4d-3a (Option B): emit the beta0/NonEdge D store INSIDE the FUSED NLL.
 
     Mirrors the restricted OptNLL store (see the NLL prefetch path ~L9860):
@@ -21095,20 +21113,10 @@ class KernelWriterAssembly(KernelWriter):
       srdInitMod.add(RegSet("s", "sgprSrdD", self.defineSgprIdx("SrdD", 4, 4)))
       srdInitMod.add(self.buildSubtileStoreInitModule(kernel, skipUndefine=True, channels=["D"],
                                                       labelSuffix=fusedSuffix, noMultipleBuffer=True))
-      # Step 4 store-init hoist: relocate the branch/memory-free leading run of the
-      # SrdD address-math into the FUSED NLL's MFMA gaps (see LogicalScheduler
-      # _weaveStoreInitIntoLoop) so it overlaps matrix compute instead of running as an
-      # exposed serial block before the store. Only for <=256x256 tiles (spill/large
-      # tiles already peak at the arch-VGPR ceiling and keep everything serial).
-      # The pure-SALU address
-      # math never touches vmcnt/lgkmcnt/vscnt/dscnt, so relocating it between MFMAs
-      # (which never touch SCC) is register- and counter-safe; _splitHoistableStoreInit
-      # fences off any branch/label/memory content.
+      # Hoist the leading address math into MFMA gaps. Large tiles already
+      # reach the VGPR limit, and staged stores overlap setup with compute.
       _largeTile = (kernel["MacroTile0"] > 256) or (kernel["MacroTile1"] > 256)
-      # The staged store already runs inside the loop, so hoisting its address math
-      # into that same loop could land the SrdD setup in a gap after the stage that
-      # reads it; staging gives this SALU its compute overlap anyway.
-      _hoistStoreInit = not _largeTile and not self.states.subtileStoreStages
+      _hoistStoreInit = allowStoreInitHoist and not _largeTile and not self.states.subtileStoreStages
       _hoistUnits = None
       if _hoistStoreInit:
         _hoistUnits, _remainder = self._splitHoistableStoreInit(list(srdInitMod.flatitems()))
