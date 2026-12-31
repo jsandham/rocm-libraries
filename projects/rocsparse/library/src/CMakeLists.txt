@@ -196,88 +196,6 @@ set(rocsparse_source
   src/level3/rocsparse_bellmm_impl.cpp
   src/level3/rocsparse_bellmm.cpp
   src/level3/rocsparse_bellmm_template_general.cpp
-  # csrmm row split
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_4_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_4_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7_4_2_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_1.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_2.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_3.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_5.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_6.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_7.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_256_16_8_8.cpp
-  src/level3/csrmm/row_split/csrmmnn_device_row_split_shared_256_8.cpp
-  src/level3/csrmm/row_split/csrmmnn_device_row_split_256_8_8.cpp
-  src/level3/csrmm/row_split/csrmmnn_device_row_split_256_8_1.cpp
-  src/level3/csrmm/row_split/csrmmtn_device_row_split_256_4.cpp
-  src/level3/csrmm/row_split/csrmmtt_device_row_split_256_4.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_remainder_256_8_8.cpp
-  src/level3/csrmm/row_split/csrmm_device_row_split_remainder_256_16_16.cpp
-  # csrmm nnz split
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_main_256_8.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_main_256_4.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_main_256_2.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_main_256_1.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_remainder_256_8.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_remainder_256_4.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_remainder_256_2.cpp
-  src/level3/csrmm/nnz_split/csrmmnn_device_nnz_split_remainder_256_1.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_32_2.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_32_4.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_32_6.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_32_8.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_64_1.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_64_2.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_64_3.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_main_256_64_4.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_1.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_2.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_4.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_8.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_16.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_32.cpp
-  src/level3/csrmm/nnz_split/csrmmnt_device_nnz_split_remainder_256_64.cpp
   # csrmm merge path
   src/level3/csrmm/merge_path/csrmmnn_device_merge_path_256_16_256.cpp
   src/level3/csrmm/merge_path/csrmmnn_device_merge_path_256_32_256.cpp
@@ -377,8 +295,18 @@ set(rocsparse_source
   src/level3/coomm/segmented/coommnn_device_segmented_remainder_256_8_4_0.cpp
   src/level3/coomm/segmented/coommnn_device_segmented_remainder_256_8_4_1.cpp
 
-  src/level3/rocsparse_csrmm_template_row_split.cpp
-  src/level3/rocsparse_csrmm_template_nnz_split.cpp
+  # Group row instantiations by output type, but keep both outputs in
+  # the same nnz unit: they share compute-precision split kernels.
+  src/level3/csrmm/panel/analysis.cpp
+  src/level3/csrmm/panel/complex.cpp
+  src/level3/csrmm/panel/int8.cpp
+  src/level3/csrmm/panel/nnz_bf16.cpp
+  src/level3/csrmm/panel/nnz_f16.cpp
+  src/level3/csrmm/panel/real.cpp
+  src/level3/csrmm/panel/row_bf16_bf16.cpp
+  src/level3/csrmm/panel/row_bf16_f32.cpp
+  src/level3/csrmm/panel/row_f16_f16.cpp
+  src/level3/csrmm/panel/row_f16_f32.cpp
   src/level3/rocsparse_csrmm_template_merge.cpp
   src/level3/rocsparse_csrmm_buffer_size_impl.cpp
   src/level3/rocsparse_csrmm_analysis_impl.cpp

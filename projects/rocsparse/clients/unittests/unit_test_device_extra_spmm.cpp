@@ -28,7 +28,7 @@
 //   library/src/level3/rocsparse_cscmm_impl.cpp    (CSC -> CSR operation flip)
 //   library/src/level3/rocsparse_csrmm_impl.cpp    (algorithm / transpose dispatch,
 //                                                   quick return, argument checks)
-//   library/src/level3/rocsparse_csrmm_template_row_split.cpp
+//   library/src/level3/csrmm/panel/row_split.hpp
 //                                                  (row-split kernels for every
 //                                                   dense column count)
 //   library/src/level3/rocsparse_bsrmm_template_*.cpp
@@ -243,9 +243,7 @@ namespace
                                            rocsparse_spmm_alg_csr_nnz_split,
                                            rocsparse_spmm_alg_csr_merge_path};
 
-    // Dense column counts: the main kernels of the sparse-times-dense routines
-    // are used for 64, 128, 192 and 256 columns at a time, the remainder
-    // kernels for what is left (1, 2, 3-4, 5-8, 9-16, 17-32 and 33-64 columns).
+    // Cover both full panels and short tails across the supported algorithms.
     const std::vector<int64_t> n_list
         = {1,  2,  3,   4,   5,   8,   9,   16,  17,  32,  33,  64,  65,  66,  68, 72,
            80, 96, 127, 128, 129, 130, 132, 144, 192, 193, 196, 256, 257, 260, 300};
@@ -441,8 +439,7 @@ TEST_F(ExtraSpmm, beta_zero)
 }
 
 // ---------------------------------------------------------------------------
-// Row-split csrmm for every dense column count n: the kernel selection chain
-// in csrmm_template_row_split.cpp depends on n (loop width, remainder, ...).
+// Row-split CSRMM: exercise panel selection and tail indexing for both layouts.
 // ---------------------------------------------------------------------------
 TEST_F(ExtraSpmm, row_split_column_sweep)
 {

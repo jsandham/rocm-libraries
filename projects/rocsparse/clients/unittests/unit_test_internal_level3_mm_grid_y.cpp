@@ -23,11 +23,11 @@
  * ************************************************************************ */
 
 //
-// Regression tests for the grid-stride loops of the csrmm row_split and coomm
+// Regression tests for the grid-stride loops of the csrmm panel and coomm
 // kernels (AISPARSE-668, AISPARSE-696).
 //
 // FOCUS. These kernels put the dense column panel on grid.y, the batch on grid.z
-// (or on grid.y for the csrmm nt and coomm atomic nn kernels) and, for the
+// (or on grid.y for the coomm atomic nn kernels) and, for the
 // coo_segmented final reduction, the dense column on grid.x. The launchers clamp
 // each extent with rocsparse::get_grid_size_{x,y,z}, which reads
 // handle->properties.maxGridSize[0..2], and every kernel grid-strides over its
@@ -36,22 +36,19 @@
 // tests shrink maxGridSize to 1, 2 and 3 blocks and run a small problem through
 // the same code path. Every case runs the unclamped control and a list of
 // (x, y, z) limits that shrink one or several axes at once, so the batch loop
-// nested in the panel loop takes more than one step on both axes:
+// and panel loops can take more than one step on both axes:
 //
 //   kernel                                  algorithm, operations        panels
-//   csrmmnn_row_split_shared_kernel         csr_row_split, A n, n <= 32  4 at n = 30
-//   csrmmnn_row_split_kernel                csr_row_split, A n, n > 32   10 + 3 at n = 83
-//   csrmmnt_row_split_* (batch on grid.y)   csr_row_split, A n, B t      n = 16, 30, 70
-//   csrmmtn_row_split_kernel                csr_row_split, A t, B n      8 at n = 30
-//   csrmmtt_row_split_kernel                csr_row_split, A t, B t      8 at n = 30
+//   csrmm_panel_kernel                      csr_row_split, A n           layout/type dependent
+//   csrmm_panel_kernel                      csr_nnz_split, A n           layout/type dependent
+//   csrmm_transpose_kernel                  csr_row_split, A t           8 at n = 30
 //   coommnn_atomic_* (batch on grid.y)      coo_atomic, A n              n = 43
 //   coommtn_atomic_main                     coo_atomic, A t              13 at n = 13
 //   coommnn_segmented_main_kernel           coo_segmented, A n           5 at n = 43
 //   coommnn_general_block_reduce (grid.x)   coo_segmented, A n           43 columns
 //   coommnn_segmented_atomic                coo_segmented_atomic, A n    5 at n = 43
 //
-// Every panel count exceeds the limits 1 and 2, and at least one of the three
-// limits does not divide it, so the last stride step is a partial one. A kernel
+// Wider cases exceed limits 1 and 2 and exercise partial last steps. A kernel
 // whose loop does not stride leaves the columns or batches past the first
 // `limit` ones unwritten.
 //
@@ -707,7 +704,7 @@ namespace
 // csrmm row_split
 // ---------------------------------------------------------------------------
 
-// csrmmnn_row_split_shared_kernel: n <= 32, ceil(30 / 8) = 4 panels of 8 columns.
+// Retain the original test names across the move to a single panel kernel.
 TEST_F(MmGridY, csrmm_row_split_nn_shared)
 {
     check_all(handle, {Format::csr, csr_rs, op_n, op_n, 30});
@@ -718,8 +715,7 @@ TEST_F(MmGridY, csrmm_row_split_nn_shared_row_order)
     check_all(handle, {Format::csr, csr_rs, op_n, op_n, 30, row_ord});
 }
 
-// csrmmnn_row_split_kernel: n > 32, 80 / 8 = 10 panels of 8 columns in the main
-// launch and 3 one-column panels in the remainder launch.
+// Partial final panels are now handled inside the same launch.
 TEST_F(MmGridY, csrmm_row_split_nn_main_and_remainder)
 {
     check_all(handle, {Format::csr, csr_rs, op_n, op_n, 83});
@@ -730,9 +726,7 @@ TEST_F(MmGridY, csrmm_row_split_nn_main_and_remainder_row_order)
     check_all(handle, {Format::csr, csr_rs, op_n, op_n, 83, row_ord});
 }
 
-// csrmmnt_row_split_*: A not transposed, B transposed. The batch is on grid.y
-// there. n = 16 runs the shared subwf kernel, n = 30 the "loop plus subwf"
-// kernel and n = 70 the 64-column loop kernel with a remainder launch.
+// Transposing B changes its effective order without moving the batch off grid.z.
 TEST_F(MmGridY, csrmm_row_split_nt_shared_loop)
 {
     check_all(handle, {Format::csr, csr_rs, op_n, op_t, 16});
@@ -754,7 +748,15 @@ TEST_F(MmGridY, csrmm_row_split_nt_row_order)
     check_all(handle, {Format::csr, csr_rs, op_n, op_t, 70, row_ord});
 }
 
-// csrmmtn_row_split_kernel: ceil(30 / 4) = 8 panels of 4 columns.
+// Exercise batched short rows in the finish pass with both B orientations.
+TEST_F(MmGridY, csrmm_nnz_split_panels)
+{
+    constexpr auto split = rocsparse_spmm_alg_csr_nnz_split;
+    check_all(handle, {Format::csr, split, op_n, op_n, 83, row_ord});
+    check_all_complex(handle, {Format::csr, split, op_n, op_c, 83});
+}
+
+// Transpose scatter: ceil(30 / 4) = 8 panels of 4 columns.
 TEST_F(MmGridY, csrmm_row_split_tn)
 {
     check_all(handle, {Format::csr, csr_rs, op_t, op_n, 30});
@@ -765,7 +767,6 @@ TEST_F(MmGridY, csrmm_row_split_tn_row_order)
     check_all(handle, {Format::csr, csr_rs, op_t, op_n, 30, row_ord});
 }
 
-// csrmmtt_row_split_kernel: ceil(30 / 4) = 8 panels of 4 columns.
 TEST_F(MmGridY, csrmm_row_split_tt)
 {
     check_all(handle, {Format::csr, csr_rs, op_t, op_t, 30});

@@ -21,67 +21,44 @@
  * THE SOFTWARE.
  *
  * ************************************************************************ */
-#define INSTANTIATE_KERNELS(kernel_macro)                                                     \
-    kernel_macro(float, int32_t, int32_t, float, float, float);                               \
-    kernel_macro(float, int64_t, int32_t, float, float, float);                               \
-    kernel_macro(float, int64_t, int64_t, float, float, float);                               \
-    kernel_macro(double, int32_t, int32_t, double, double, double);                           \
-    kernel_macro(double, int64_t, int32_t, double, double, double);                           \
-    kernel_macro(double, int64_t, int64_t, double, double, double);                           \
-    kernel_macro(rocsparse_float_complex,                                                     \
-                 int32_t,                                                                     \
-                 int32_t,                                                                     \
-                 rocsparse_float_complex,                                                     \
-                 rocsparse_float_complex,                                                     \
-                 rocsparse_float_complex);                                                    \
-    kernel_macro(rocsparse_float_complex,                                                     \
-                 int64_t,                                                                     \
-                 int32_t,                                                                     \
-                 rocsparse_float_complex,                                                     \
-                 rocsparse_float_complex,                                                     \
-                 rocsparse_float_complex);                                                    \
-    kernel_macro(rocsparse_float_complex,                                                     \
-                 int64_t,                                                                     \
-                 int64_t,                                                                     \
-                 rocsparse_float_complex,                                                     \
-                 rocsparse_float_complex,                                                     \
-                 rocsparse_float_complex);                                                    \
-    kernel_macro(rocsparse_double_complex,                                                    \
-                 int32_t,                                                                     \
-                 int32_t,                                                                     \
-                 rocsparse_double_complex,                                                    \
-                 rocsparse_double_complex,                                                    \
-                 rocsparse_double_complex);                                                   \
-    kernel_macro(rocsparse_double_complex,                                                    \
-                 int64_t,                                                                     \
-                 int32_t,                                                                     \
-                 rocsparse_double_complex,                                                    \
-                 rocsparse_double_complex,                                                    \
-                 rocsparse_double_complex);                                                   \
-    kernel_macro(rocsparse_double_complex,                                                    \
-                 int64_t,                                                                     \
-                 int64_t,                                                                     \
-                 rocsparse_double_complex,                                                    \
-                 rocsparse_double_complex,                                                    \
-                 rocsparse_double_complex);                                                   \
-    kernel_macro(float, int32_t, int32_t, _Float16, _Float16, float);                         \
-    kernel_macro(float, int64_t, int32_t, _Float16, _Float16, float);                         \
-    kernel_macro(float, int64_t, int64_t, _Float16, _Float16, float);                         \
-    kernel_macro(float, int32_t, int32_t, _Float16, _Float16, _Float16);                      \
-    kernel_macro(float, int64_t, int32_t, _Float16, _Float16, _Float16);                      \
-    kernel_macro(float, int64_t, int64_t, _Float16, _Float16, _Float16);                      \
-    kernel_macro(float, int32_t, int32_t, rocsparse_bfloat16, rocsparse_bfloat16, float);     \
-    kernel_macro(float, int64_t, int32_t, rocsparse_bfloat16, rocsparse_bfloat16, float);     \
-    kernel_macro(float, int64_t, int64_t, rocsparse_bfloat16, rocsparse_bfloat16, float);     \
-    kernel_macro(                                                                             \
-        float, int32_t, int32_t, rocsparse_bfloat16, rocsparse_bfloat16, rocsparse_bfloat16); \
-    kernel_macro(                                                                             \
-        float, int64_t, int32_t, rocsparse_bfloat16, rocsparse_bfloat16, rocsparse_bfloat16); \
-    kernel_macro(                                                                             \
-        float, int64_t, int64_t, rocsparse_bfloat16, rocsparse_bfloat16, rocsparse_bfloat16); \
-    kernel_macro(int32_t, int32_t, int32_t, int8_t, int8_t, int32_t);                         \
-    kernel_macro(int32_t, int64_t, int32_t, int8_t, int8_t, int32_t);                         \
-    kernel_macro(int32_t, int64_t, int64_t, int8_t, int8_t, int32_t);                         \
-    kernel_macro(float, int32_t, int32_t, int8_t, int8_t, float);                             \
-    kernel_macro(float, int64_t, int32_t, int8_t, int8_t, float);                             \
-    kernel_macro(float, int64_t, int64_t, int8_t, int8_t, float);
+#pragma once
+
+// Keep the index and data tuples shared between the panel and merge paths.
+// The panel translation units instantiate subsets so that the expensive
+// FP16/BF16 row kernels can compile concurrently.
+#define ROCSPARSE_CSRMM_INDICES(M, T, A, C) \
+    M(T, int32_t, int32_t, A, A, C);        \
+    M(T, int64_t, int32_t, A, A, C);        \
+    M(T, int64_t, int64_t, A, A, C);
+
+#define ROCSPARSE_CSRMM_REAL(M)                     \
+    ROCSPARSE_CSRMM_INDICES(M, float, float, float) \
+    ROCSPARSE_CSRMM_INDICES(M, double, double, double)
+
+#define ROCSPARSE_CSRMM_COMPLEX(M)                                                    \
+    ROCSPARSE_CSRMM_INDICES(                                                          \
+        M, rocsparse_float_complex, rocsparse_float_complex, rocsparse_float_complex) \
+    ROCSPARSE_CSRMM_INDICES(                                                          \
+        M, rocsparse_double_complex, rocsparse_double_complex, rocsparse_double_complex)
+
+#define ROCSPARSE_CSRMM_F16_F32(M) ROCSPARSE_CSRMM_INDICES(M, float, _Float16, float)
+
+#define ROCSPARSE_CSRMM_F16_F16(M) ROCSPARSE_CSRMM_INDICES(M, float, _Float16, _Float16)
+
+#define ROCSPARSE_CSRMM_BF16_F32(M) ROCSPARSE_CSRMM_INDICES(M, float, rocsparse_bfloat16, float)
+
+#define ROCSPARSE_CSRMM_BF16_BF16(M) \
+    ROCSPARSE_CSRMM_INDICES(M, float, rocsparse_bfloat16, rocsparse_bfloat16)
+
+#define ROCSPARSE_CSRMM_INT8(M)                          \
+    ROCSPARSE_CSRMM_INDICES(M, int32_t, int8_t, int32_t) \
+    ROCSPARSE_CSRMM_INDICES(M, float, int8_t, float)
+
+#define INSTANTIATE_KERNELS(M)   \
+    ROCSPARSE_CSRMM_REAL(M)      \
+    ROCSPARSE_CSRMM_COMPLEX(M)   \
+    ROCSPARSE_CSRMM_F16_F32(M)   \
+    ROCSPARSE_CSRMM_F16_F16(M)   \
+    ROCSPARSE_CSRMM_BF16_F32(M)  \
+    ROCSPARSE_CSRMM_BF16_BF16(M) \
+    ROCSPARSE_CSRMM_INT8(M)

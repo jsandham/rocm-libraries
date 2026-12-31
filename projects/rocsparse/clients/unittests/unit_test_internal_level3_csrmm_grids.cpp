@@ -32,8 +32,8 @@
 //   * merge path: block_count = (m + nnz - 1) / 256 + 1, a uint64_t. Because it
 //     derives from m + nnz rather than from a single index it is genuinely wider
 //     than 32 bits.
-//   * nnz split: nblocks = (nnz - 1) / 256 + 1 from an int64_t nnz, plus the
-//     dense-column extent n for the final block reduction.
+//   * nnz split: one partial vector per 256-entry chunk of a long row,
+//     plus a finishing pass over the rows.
 //
 // The kernels then read the block index back into a plain int and indexed blocks
 // directly, so the value was truncated twice: once narrowing into dim3 and again
@@ -43,11 +43,9 @@
 // index to 64 bits.
 //
 // WHY NOT TEST THE REAL THRESHOLD. The limit that binds is the work-item count,
-// gridDim.x * blockDim.x < 2^32, not maxGridSize[0]. The nnz split grids run one
-// 256-thread block per 256 non-zeros, so they clamp once nnz exceeds
-// 16,777,215 * 256, about 4.3e9 non-zeros. The 1024-thread block reduction runs
-// one block per dense column and clamps at n >= 4,194,304, which is easy to
-// allocate. The merge path kernels clamp from m + nnz of about 4.3e9 (256 lanes
+// gridDim.x * blockDim.x < 2^32, not maxGridSize[0]. The split grid
+// covers several chunks per block, so the real limit would require billions
+// of non-zeros. The merge path kernels clamp from m + nnz of about 4.3e9 (256 lanes
 // per merge block) to 1.4e11 (8 lanes). These tests shrink the limit with
 // ScopedMaxGridSizeX for speed, not because the real threshold is unreachable:
 // a small problem then runs through the same code path in milliseconds, and the
@@ -57,16 +55,17 @@
 // WHAT MAKES EACH CASE LOAD-BEARING. The matrix is sized so that the unclamped
 // grid is many blocks wide for every kernel under test:
 //
-//   * nnz = 8704 over m = 512 rows gives nblocks = 34 for the nnz split kernels.
+//   * nnz = 8704 over m = 512 rows gives 34 chunks for nnz split. Short
+//     rows use the finishing pass; the varying long-row test below also
+//     exercises the intermediate partials and per-batch row limits.
 //   * m + nnz = 9216 gives block_count = 36 for the merge path, and the merge
 //     kernels that assign BLOCKSIZE / WF_SIZE merge blocks per block still need
 //     ceil(36 / 16) = 3 blocks in the narrowest configuration (n <= 16).
 //
 // With the limit shrunk to clamped_grid_x = 2 every one of those grids is
 // clamped, so a kernel that does not grid-stride drops most of its work and the
-// result is visibly wrong. The nn and nt kernel families are selected by the B
-// layout (column order reaches csrmmnn_*, row order reaches csrmmnt_*), and n is
-// varied to reach both the "main" and the "remainder" kernels of each family.
+// result is visibly wrong. Both B layouts and aligned and partial panels
+// are covered.
 //
 // INDEX TYPES. Every grid case runs once per row pointer / column index pair
 // that CSR spmm accepts (i32/i32, i64/i32, i64/i64), so each instantiation of
@@ -635,12 +634,7 @@ TEST_P(CsrmmGrids, merge_path_nt_remainder_only_grid_stride)
 // nnz split (AISPARSE-672)
 // ---------------------------------------------------------------------------
 
-// csrmmnn_nnz_split_main_kernel plus csrmmnn_general_block_reduce. This is the
-// case that also covers the block reduction buffer strides: the producing
-// kernels used to take the row stride of row_block_red / val_block_red from
-// hipGridDim_x, which only equals nblocks while the grid is unclamped, while the
-// consumer always used nblocks. Clamping grid.x without fixing that would read
-// the reduction buffers at the wrong offsets.
+// Aligned and partial vector panels for column-major and row-major B.
 TEST_P(CsrmmGrids, nnz_split_nn_main_grid_stride)
 {
     check_clamped_grid_matches_host(handle,
@@ -651,8 +645,6 @@ TEST_P(CsrmmGrids, nnz_split_nn_main_grid_stride)
                                     rocsparse_order_column);
 }
 
-// csrmmnn_nnz_split_remainder_kernel as well: n = 35 leaves 3 columns after the
-// 8-wide main pass.
 TEST_P(CsrmmGrids, nnz_split_nn_remainder_grid_stride)
 {
     check_clamped_grid_matches_host(handle,
@@ -663,7 +655,6 @@ TEST_P(CsrmmGrids, nnz_split_nn_remainder_grid_stride)
                                     rocsparse_order_column);
 }
 
-// csrmmnt_nnz_split_main_kernel, grid.x sized directly from nnz.
 TEST_P(CsrmmGrids, nnz_split_nt_main_grid_stride)
 {
     check_clamped_grid_matches_host(handle,
@@ -674,7 +665,6 @@ TEST_P(CsrmmGrids, nnz_split_nt_main_grid_stride)
                                     rocsparse_order_row);
 }
 
-// csrmmnt_nnz_split_remainder_kernel as well.
 TEST_P(CsrmmGrids, nnz_split_nt_remainder_grid_stride)
 {
     check_clamped_grid_matches_host(handle,
@@ -692,18 +682,15 @@ TEST_P(CsrmmGrids, nnz_split_nt_remainder_grid_stride)
 // so its grid is ceil(nblocks / 256): a single block for the default shape, which
 // means the clamp there can never bite and the stride loop never runs. The
 // many-blocks shape has nblocks = 560, so that grid is 3 blocks wide and clamping
-// it to 2 forces the stride loop. row_limits feeds the dichotomic search in every
-// compute kernel, so a gap in it shows up as wrong rows rather than as a missing
-// tail.
-//
-// This shape also drives the nn compute kernels and the block reduction over 560
-// nnz blocks instead of 34, which is a much longer stride loop than the cases
-// above.
+// it to 2 forces the stride loop. Include long rows so that each chunk
+// actually reads the matching row limit and writes a partial.
 // ---------------------------------------------------------------------------
 
 TEST_P(CsrmmGrids, nnz_split_analysis_grid_stride)
 {
-    const CsrMatrix a = make_matrix(many_blocks_m, many_blocks_nnz_per_row);
+    const CsrMatrix a = make_matrix_with_rows(many_blocks_m, 1, [](int32_t i, int32_t) {
+        return i % 2 ? 2 * many_blocks_nnz_per_row : 0;
+    });
     ASSERT_GT((a.nnz - 1) / 256 + 1, 2 * 256)
         << "the shape must need more than two blocks of row-limit threads for this "
            "test to reach the analysis stride loop";
@@ -723,13 +710,8 @@ TEST_P(CsrmmGrids, merge_path_many_blocks_grid_stride)
 // ---------------------------------------------------------------------------
 // Batched, batch_count_C = 2
 //
-// The batch dimension runs on grid.y, which is not clamped here, so these cases
-// check that the per-batch offsets survive the grid.x stride loops. A, B and C
-// are all batched, and each batch of A has its own column pattern and values,
-// so the merge path computes a separate coordinate set per batch
-// (offsets_batch_stride_A != 0), and the nnz split reduction reads its own
-// nblocks * n slice of val_block_red per batch. Reading the wrong batch
-// anywhere gives a wrong result.
+// A, B and C are all batched. The coordinate table or per-batch partials
+// must remain distinct when grid.x is clamped.
 // ---------------------------------------------------------------------------
 
 TEST_P(CsrmmGrids, batched_merge_path_nn_grid_stride_n16)
@@ -790,6 +772,22 @@ TEST_P(CsrmmGrids, batched_nnz_split_nt_remainder_grid_stride)
 // every batch would still pass. Here the batches share nnz but not row_ptr, so
 // each merge path kernel must read the coordinate set of its own batch.
 // ---------------------------------------------------------------------------
+
+TEST_P(CsrmmGrids, batched_nnz_split_distinct_row_limits)
+{
+    // Each batch places its long rows in a different half of A. Reusing
+    // batch zero's segmentation for batch one would skip entire rows.
+    const auto a = make_matrix_with_rows(default_m, batched_count, [](int32_t row, int32_t batch) {
+        constexpr int32_t lengths[] = {0, 1, 255, 256, 257, 319, 0, 0};
+        const bool        first     = row < default_m / 2;
+        return first == (batch == 1) ? lengths[row % 8] : 0;
+    });
+    for(auto order : {rocsparse_order_row, rocsparse_order_column})
+    {
+        check_clamped_grid_matches_host(
+            handle, GetParam(), a, 19, rocsparse_spmm_alg_csr_nnz_split, order);
+    }
+}
 
 TEST_P(CsrmmGrids, batched_varying_rows_merge_path_nn_grid_stride_n16)
 {

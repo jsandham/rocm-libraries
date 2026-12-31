@@ -42,9 +42,99 @@
 //
 #include "unit_test_utils.hpp"
 
+#include "csrmm_panel_dispatch.hpp"
 #include "rocsparse_csrmm.hpp" // csrmm_select_default_alg + line_nnz_profile
 
 #include <gtest/gtest.h>
+
+TEST(internal_hostblocks_csrmm_alg, panel_geometry)
+{
+    using namespace rocsparse;
+    for(const bool column : {false, true})
+    {
+        for(const int n : {1,  2,  3,  4,  7,  8,  9,   15,  16,  17,  23,   24,  25,
+                           31, 32, 33, 63, 64, 65, 127, 128, 129, 257, 1024, 1025})
+        {
+            auto check = [&](auto tile) {
+                using tile_type = decltype(tile);
+                EXPECT_EQ(tile.column, column);
+                EXPECT_LE(tile.width, static_cast<uint32_t>(n));
+                if(tile.interleaved)
+                {
+                    EXPECT_EQ((n - 1) / tile.lanes + 1, tile.width);
+                }
+                if(tile.full)
+                {
+                    EXPECT_EQ(n % (tile.width * tile.lanes), 0u);
+                }
+                for(const uint32_t wave : {32u, 64u})
+                {
+                    const auto threads = csrmm_panel_threads<tile_type, csrmm_pass::direct>(wave);
+                    EXPECT_EQ(threads, tile.groups * tile.lanes);
+                    EXPECT_EQ(wave % threads, 0u);
+                    EXPECT_EQ((csrmm_panel_threads<tile_type, csrmm_pass::split>(wave)), wave);
+                }
+                return rocsparse_status_success;
+            };
+            EXPECT_EQ(csrmm_dispatch_panel_basic<double>(column, 65536, n, 262144, check),
+                      rocsparse_status_success);
+            EXPECT_EQ(csrmm_dispatch_panel_basic<rocsparse_double_complex>(
+                          column, 65536, n, 4194304, check),
+                      rocsparse_status_success);
+            auto check_split = [&](auto split, auto finish) {
+                check(split);
+                return check(finish);
+            };
+            if(!column)
+            {
+                EXPECT_EQ(csrmm_dispatch_atomic(4096, n, 65536, check_split),
+                          rocsparse_status_success);
+                EXPECT_EQ(csrmm_dispatch_atomic(4096, n, 524288, check_split),
+                          rocsparse_status_success);
+                EXPECT_EQ(csrmm_dispatch_atomic(4097, n, 40 * 4097, check_split),
+                          rocsparse_status_success);
+            }
+            for(const bool column_C : {false, true})
+            {
+                for(const int m : {128, 4096, 4097, 65537})
+                {
+                    for(const bool accumulate : {false, true})
+                    {
+                        EXPECT_EQ(csrmm_dispatch_tuned<float>(
+                                      column, column_C, accumulate, m, n, 512, m * 16, 16, check),
+                                  rocsparse_status_success);
+                    }
+                    EXPECT_EQ(csrmm_dispatch_tuned<_Float16>(
+                                  column, column_C, false, m, n, 512, m * 16, 0, check),
+                              rocsparse_status_success);
+                    EXPECT_EQ(
+                        csrmm_dispatch_split_tuned(column, column_C, m, n, m * 16, 0, check_split),
+                        rocsparse_status_success);
+                    EXPECT_EQ(csrmm_dispatch_split_tuned(
+                                  column, column_C, m, n, m * 16, m + 1, check_split),
+                              rocsparse_status_success);
+                }
+            }
+        }
+    }
+}
+
+TEST(internal_hostblocks_csrmm_alg, split_workspace)
+{
+    // Row owners are padded independently of the compute value type.
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(1), 64);
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(64), 64);
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(65), 128);
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(255), 256);
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(256), 256);
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(257), 320);
+    EXPECT_EQ(rocsparse::csrmm_limits_stride(int64_t(1) << 32), int64_t(1) << 32);
+    size_t bytes = 4096;
+    EXPECT_EQ(rocsparse::csrmm_batch_workspace(&bytes, 3), rocsparse_status_success);
+    EXPECT_EQ(bytes, 12288u);
+    bytes = std::numeric_limits<size_t>::max() / 3 + 1;
+    EXPECT_EQ(rocsparse::csrmm_batch_workspace(&bytes, 3), rocsparse_status_invalid_size);
+}
 
 namespace
 {

@@ -41,8 +41,8 @@ rocsparse_status rocsparse::csrmm_select_default_alg(rocsparse_operation        
         return rocsparse_status_success;
     }
 
-    // The load-balanced kernels only apply to non-transposed, single-batch
-    // multiplies; the profile is only computed in those cases. With nothing
+    // Only non-transposed, single-batch multiplies get a profile for
+    // automatic selection. Explicit nnz-split also supports batches. With nothing
     // cached (e.g. the preprocess/analysis stage was skipped, so compute runs
     // without a profile) keep the historical, capture-safe row-split default.
     if(trans_A != rocsparse_operation_none || is_batched || !profile.known || profile.nnz <= 0
@@ -80,7 +80,7 @@ rocsparse_status rocsparse::csrmm_select_default_alg(rocsparse_operation        
     const int64_t balanced_work     = s_imbalance_C * profile.nnz;
     // A row spanning at least eight 256-entry chunks can keep many waves
     // busy. On gfx1250, splitting paid off at half a CU's average work
-    // for FP32 partials and for native FP32 atomic adds.
+    // for half-precision inputs with FP32 accumulation.
     const bool chunked = chunk_long_rows && profile.max >= 2048
                          && longest_line_work >= profile.nnz / 2 + profile.nnz % 2;
     if(chunked || longest_line_work >= balanced_work)

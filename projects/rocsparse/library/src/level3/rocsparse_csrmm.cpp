@@ -385,7 +385,7 @@ rocsparse_status rocsparse::csrmm(rocsparse_handle          handle,
     // Re-derive the same load-balanced choice made at analysis from the cached
     // profile. Pure and launch-free, so the capture-sensitive compute stage stays
     // free of kernels and synchronizations.
-    // A positive maximum is a performance hint for row-split. Explicit
+    // A positive maximum is a performance hint for the row and finish tiles. Explicit
     // algorithms and callers without analysis use the profile-free tiles.
     int64_t max_row_nnz = 0;
     if(alg == rocsparse_csrmm_alg_default && alg_info != nullptr && alg_info->profile != nullptr)

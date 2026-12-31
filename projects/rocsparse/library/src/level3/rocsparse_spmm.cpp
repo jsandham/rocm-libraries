@@ -277,6 +277,14 @@ namespace rocsparse
     {
         ROCSPARSE_ROUTINE_TRACE;
 
+        // A split analysis writes one row-limit table per sparse batch to
+        // workspace sized for C. Reject inconsistent counts before that write.
+        if((mat_A->format == rocsparse_format_csr || mat_A->format == rocsparse_format_csc)
+           && mat_A->batch_count != 1 && mat_A->batch_count != mat_C->batch_count)
+        {
+            return rocsparse_status_invalid_value;
+        }
+
         switch(mat_A->format)
         {
         case rocsparse_format_csr:
@@ -311,20 +319,20 @@ namespace rocsparse
                && rocsparse::csrmm_use_gfx1250_tiles(handle))
             {
                 const bool column_B     = rocsparse::csrmm_column_B(trans_B, mat_B->order);
-                const bool fp32_atomics = !column_B && mat_C->data_type == rocsparse_datatype_f32_r;
+                const bool fp32_output  = !column_B && mat_C->data_type == rocsparse_datatype_f32_r;
                 if(m <= 4096)
                 {
-                    // Narrow outputs have few independent panels. Retain nnz-split
-                    // sooner for these, or when native FP32 atomic adds are cheap.
+                    // Narrow outputs have few independent panels. Keep the
+                    // lower split threshold for FP32 output with contiguous B.
                     const bool narrow = column_B ? n <= 32 || (n < 128 && mat_A->nnz < 64 * m)
                                                  : n < 32 && m > 1024 && mat_A->nnz < 64 * m;
-                    if(fp32_atomics && m > 1024 && n < 32)
+                    if(fp32_output && m > 1024 && n < 32)
                     {
                         alg_info.row_split_limit = 256;
                     }
                     else
                     {
-                        alg_info.row_split_limit = (narrow || fp32_atomics) && n > 1 ? 512 : 1024;
+                        alg_info.row_split_limit = (narrow || fp32_output) && n > 1 ? 512 : 1024;
                     }
                 }
                 else
@@ -498,7 +506,9 @@ namespace rocsparse
                                                                        mat_A->row_type,
                                                                        mat_A->const_row_data,
                                                                        buffer_size));
-                return rocsparse_status_success;
+                // cscmm_buffer_size calls the single-batch CSR template
+                // directly, bypassing the CSR batched workspace wrapper.
+                return rocsparse::csrmm_batch_workspace(buffer_size, mat_C->batch_count);
             }
             case rocsparse_spmm_stage_preprocess:
             {

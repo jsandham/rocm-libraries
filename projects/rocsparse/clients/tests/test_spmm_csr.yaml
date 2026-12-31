@@ -342,7 +342,7 @@ Tests:
   orderC: [rocsparse_order_column]
 
 # A column-major transposed B is physically row-major. Exercise both the
-# partial vector store and the generic exact-width path on a large row grid.
+# partial vector store and the intermediate-width panels on a large row grid.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -442,8 +442,7 @@ Tests:
 ##############################
 # Quick - coverage widening (nnz_split / merge_path column-count dispatch)
 ##############################
-# nnz_split NT path: sweep N to hit the n>=256 / >=192 / >=128 / >=64 main
-# kernels plus the <=1/2/4/8/16/32 remainder kernels in csrmm_template_nnz_split.
+# Effective row-major B: sweep N across full and partial panels.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -463,7 +462,7 @@ Tests:
   orderB: [rocsparse_order_column]
   orderC: [rocsparse_order_column]
 
-# nnz_split NN path: small N to hit the n>=8/4/2/1 main + <=1/2/4/8 remainder.
+# Effective column-major B: narrow widths and partial vectors.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -483,7 +482,7 @@ Tests:
   orderB: [rocsparse_order_column]
   orderC: [rocsparse_order_column]
 
-# merge_path NT path: sweep N across the same column-count dispatch chain.
+# merge_path NT path: sweep N across the column-count dispatch chain.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -526,9 +525,8 @@ Tests:
 ##############################
 # Quick - level3 coverage: csrmm row_split kernel column-count dispatch
 ##############################
-# row_split NT path (csrmmnt_template_row_split): transB=transpose + orderB=column
-# routes to the column-count dispatch chain (num_cols>=16..64) plus the small-N
-# remainder kernels (end-start<=8 / <=16). Sweep N=1..64 to hit every branch.
+# Transposed column-major B is contiguous along the output columns.
+# Sweep N=1..64 to exercise full and partial panels.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -551,9 +549,7 @@ Tests:
   orderB: [rocsparse_order_column]
   orderC: [rocsparse_order_column]
 
-# row_split NN path (csrmmnn_template_row_split): transB=none + orderB=column.
-# Small N (<=32) hits the shared kernel; larger non-multiple-of-8 N hits the
-# 8-column main + 1-column remainder launches.
+# Non-transposed column-major B: strided reads with a range of panel tails.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -594,7 +590,7 @@ Tests:
   orderB: [rocsparse_order_row]
   orderC: [rocsparse_order_column]
 
-# row_split TN/TT paths (csrmmtn/csrmmtt): transA=transpose with transB none/transpose.
+# Transposed A: scatter with and without transposing B.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -638,8 +634,7 @@ Tests:
 ##############################
 # Quick - level3 coverage: csrmm nnz_split kernel column-count / remainder dispatch
 ##############################
-# nnz_split NN main + remainder dispatch: sweep small N so n>=8/4/2/1 and every
-# remainder (n%8) branch (<=1/2/4/8) is taken.
+# Column-major B: sweep narrow widths and all tails modulo eight.
 - name: spmm_csr
   category: quick
   function: spmm_csr
@@ -659,8 +654,7 @@ Tests:
   orderB: [rocsparse_order_column]
   orderC: [rocsparse_order_column]
 
-# nnz_split NT main thresholds (n>=64/128/192/256) and every remainder kernel
-# (remainder<=1/2/4/8/16/32) via N chosen so n%block hits each bucket.
+# Effective row-major B: test tails near multiples of 64.
 - name: spmm_csr
   category: quick
   function: spmm_csr

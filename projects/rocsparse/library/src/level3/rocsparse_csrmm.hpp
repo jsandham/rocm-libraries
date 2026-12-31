@@ -27,6 +27,8 @@
 #include "rocsparse_handle.hpp"
 #include "rocsparse_line_nnz_profile.hpp"
 
+#include <limits>
+
 typedef enum rocsparse_csrmm_alg_
 {
     rocsparse_csrmm_alg_default = 0,
@@ -43,6 +45,31 @@ namespace rocsparse
     inline bool spmm_is_batched(int64_t batch_count_C)
     {
         return batch_count_C > 1;
+    }
+
+    inline constexpr int32_t csrmm_chunk_size = 256;
+
+    // One owner per chunk. Align the following compute values to at
+    // least 256 bytes with either 32- or 64-bit row indices.
+    inline int64_t csrmm_limits_stride(int64_t blocks)
+    {
+        return ((blocks + 63) / 64) * 64;
+    }
+
+    // Both CSR and transposed CSC use a row-limit table for each sparse
+    // batch and a private partial vector per chunk for each output batch.
+    // Reserve space for all tables even if the input is broadcast.
+    inline rocsparse_status csrmm_batch_workspace(size_t* bytes, int64_t batch_count_C)
+    {
+        if(batch_count_C > 1)
+        {
+            if(*bytes > std::numeric_limits<size_t>::max() / batch_count_C)
+            {
+                return rocsparse_status_invalid_size;
+            }
+            *bytes *= static_cast<size_t>(batch_count_C);
+        }
+        return rocsparse_status_success;
     }
 
     inline bool csrmm_use_gfx1250_tiles(rocsparse_handle handle)

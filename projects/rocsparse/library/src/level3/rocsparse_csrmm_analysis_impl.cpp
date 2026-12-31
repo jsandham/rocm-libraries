@@ -32,19 +32,15 @@
 
 namespace rocsparse
 {
-    template <typename I, typename J, typename A>
-    rocsparse_status csrmm_analysis_template_nnz_split(rocsparse_handle          handle,
-                                                       rocsparse_operation       trans_A,
-                                                       rocsparse_csrmm_alg       alg,
-                                                       J                         m,
-                                                       J                         n,
-                                                       J                         k,
-                                                       I                         nnz,
-                                                       const rocsparse_mat_descr descr,
-                                                       const A*                  csr_val,
-                                                       const I*                  csr_row_ptr,
-                                                       const J*                  csr_col_ind,
-                                                       void*                     temp_buffer);
+    template <typename I, typename J>
+    rocsparse_status csrmm_analysis_template_nnz_split(rocsparse_handle     handle,
+                                                       J                    m,
+                                                       I                    nnz,
+                                                       int64_t              batch_count,
+                                                       int64_t              offsets_stride,
+                                                       rocsparse_index_base base,
+                                                       const I*             offsets,
+                                                       void*                temp_buffer);
 
     template <typename I, typename J, typename A>
     rocsparse_status csrmm_analysis_template_merge(rocsparse_handle          handle,
@@ -84,19 +80,18 @@ namespace rocsparse
         {
         case rocsparse_csrmm_alg_nnz_split:
         {
-            RETURN_IF_ROCSPARSE_ERROR(rocsparse::csrmm_analysis_template_nnz_split(handle,
-                                                                                   trans_A,
-                                                                                   alg,
-                                                                                   m,
-                                                                                   n,
-                                                                                   k,
-                                                                                   nnz,
-                                                                                   descr,
-                                                                                   csr_val,
-                                                                                   csr_row_ptr,
-                                                                                   csr_col_ind,
-                                                                                   temp_buffer));
-            return rocsparse_status_success;
+            if(trans_A != rocsparse_operation_none)
+            {
+                return rocsparse_status_success;
+            }
+            return rocsparse::csrmm_analysis_template_nnz_split(handle,
+                                                                m,
+                                                                nnz,
+                                                                batch_count,
+                                                                offsets_batch_stride_A,
+                                                                descr->base,
+                                                                csr_row_ptr,
+                                                                temp_buffer);
         }
 
         case rocsparse_csrmm_alg_merge_path:

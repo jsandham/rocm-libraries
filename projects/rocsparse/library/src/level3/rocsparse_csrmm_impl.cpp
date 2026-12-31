@@ -40,7 +40,6 @@ namespace rocsparse
                                               J                   n,
                                               J                   k,
                                               I                   nnz,
-                                              J                   batch_count_A,
                                               int64_t             offsets_batch_stride_A,
                                               int64_t             columns_values_batch_stride_A,
                                               const T*            alpha,
@@ -50,7 +49,6 @@ namespace rocsparse
                                               const J*                  csr_col_ind,
                                               const B*                  dense_B,
                                               int64_t                   ldb,
-                                              J                         batch_count_B,
                                               int64_t                   batch_stride_B,
                                               rocsparse_order           order_B,
                                               const T*                  beta,
@@ -60,15 +58,13 @@ namespace rocsparse
                                               int64_t                   batch_stride_C,
                                               rocsparse_order           order_C,
                                               bool                      force_conj_A,
-                                              int64_t                   max_row_nnz = 0);
+                                              int64_t                   max_row_nnz);
 
     template <typename T, typename I, typename J, typename A, typename B, typename C>
     rocsparse_status csrmm_template_nnz_split(rocsparse_handle    handle,
-                                              rocsparse_operation trans_A,
                                               rocsparse_operation trans_B,
                                               J                   m,
                                               J                   n,
-                                              J                   k,
                                               I                   nnz,
                                               int64_t             offsets_batch_stride_A,
                                               int64_t             columns_values_batch_stride_A,
@@ -88,7 +84,8 @@ namespace rocsparse
                                               int64_t                   batch_stride_C,
                                               rocsparse_order           order_C,
                                               void*                     temp_buffer,
-                                              bool                      force_conj_A);
+                                              bool                      force_conj_A,
+                                              int64_t                   max_row_nnz);
     template <typename T, typename I, typename J, typename A, typename B, typename C>
     rocsparse_status csrmm_template_merge(rocsparse_handle          handle,
                                           rocsparse_operation       trans_A,
@@ -150,185 +147,112 @@ namespace rocsparse
     {
         ROCSPARSE_ROUTINE_TRACE;
 
+        // A singleton input is broadcast even when its descriptor has a
+        // nonzero stride. In particular its row-limit table is shared.
+        if(batch_count_A == 1)
+        {
+            offsets_batch_stride_A        = 0;
+            columns_values_batch_stride_A = 0;
+        }
+        if(batch_count_B == 1)
+        {
+            batch_stride_B = 0;
+        }
+
+        // The load-balanced algorithms require CSR rows of op(A).
+        // Transposed and conjugate-transposed A share the scatter path.
+        if(trans_A != rocsparse_operation_none)
+        {
+            alg = rocsparse_csrmm_alg_row_split;
+        }
+
         switch(alg)
         {
         case rocsparse_csrmm_alg_default:
         case rocsparse_csrmm_alg_row_split:
-        {
-            RETURN_IF_ROCSPARSE_ERROR(
-                rocsparse::csrmm_template_row_split(handle,
-                                                    trans_A,
-                                                    trans_B,
-                                                    m,
-                                                    n,
-                                                    k,
-                                                    nnz,
-                                                    batch_count_A,
-                                                    offsets_batch_stride_A,
-                                                    columns_values_batch_stride_A,
-                                                    alpha,
-                                                    descr,
-                                                    csr_val,
-                                                    csr_row_ptr,
-                                                    csr_col_ind,
-                                                    dense_B,
-                                                    ldb,
-                                                    batch_count_B,
-                                                    batch_stride_B,
-                                                    order_B,
-                                                    beta,
-                                                    dense_C,
-                                                    ldc,
-                                                    batch_count_C,
-                                                    batch_stride_C,
-                                                    order_C,
-                                                    force_conj_A,
-                                                    max_row_nnz));
-            return rocsparse_status_success;
-        }
-
+            return rocsparse::csrmm_template_row_split(handle,
+                                                       trans_A,
+                                                       trans_B,
+                                                       m,
+                                                       n,
+                                                       k,
+                                                       nnz,
+                                                       offsets_batch_stride_A,
+                                                       columns_values_batch_stride_A,
+                                                       alpha,
+                                                       descr,
+                                                       csr_val,
+                                                       csr_row_ptr,
+                                                       csr_col_ind,
+                                                       dense_B,
+                                                       ldb,
+                                                       batch_stride_B,
+                                                       order_B,
+                                                       beta,
+                                                       dense_C,
+                                                       ldc,
+                                                       batch_count_C,
+                                                       batch_stride_C,
+                                                       order_C,
+                                                       force_conj_A,
+                                                       max_row_nnz);
         case rocsparse_csrmm_alg_nnz_split:
-        {
-            switch(trans_A)
-            {
-            case rocsparse_operation_none:
-            {
-                RETURN_IF_ROCSPARSE_ERROR(
-                    rocsparse::csrmm_template_nnz_split(handle,
-                                                        trans_A,
-                                                        trans_B,
-                                                        m,
-                                                        n,
-                                                        k,
-                                                        nnz,
-                                                        offsets_batch_stride_A,
-                                                        columns_values_batch_stride_A,
-                                                        alpha,
-                                                        descr,
-                                                        csr_val,
-                                                        csr_row_ptr,
-                                                        csr_col_ind,
-                                                        dense_B,
-                                                        ldb,
-                                                        batch_stride_B,
-                                                        order_B,
-                                                        beta,
-                                                        dense_C,
-                                                        ldc,
-                                                        batch_count_C,
-                                                        batch_stride_C,
-                                                        order_C,
-                                                        temp_buffer,
-                                                        force_conj_A));
-                return rocsparse_status_success;
-            }
-            case rocsparse_operation_transpose:
-            case rocsparse_operation_conjugate_transpose:
-            {
-                RETURN_IF_ROCSPARSE_ERROR(
-                    rocsparse::csrmm_template_row_split(handle,
-                                                        trans_A,
-                                                        trans_B,
-                                                        m,
-                                                        n,
-                                                        k,
-                                                        nnz,
-                                                        batch_count_A,
-                                                        offsets_batch_stride_A,
-                                                        columns_values_batch_stride_A,
-                                                        alpha,
-                                                        descr,
-                                                        csr_val,
-                                                        csr_row_ptr,
-                                                        csr_col_ind,
-                                                        dense_B,
-                                                        ldb,
-                                                        batch_count_B,
-                                                        batch_stride_B,
-                                                        order_B,
-                                                        beta,
-                                                        dense_C,
-                                                        ldc,
-                                                        batch_count_C,
-                                                        batch_stride_C,
-                                                        order_C,
-                                                        force_conj_A));
-                return rocsparse_status_success;
-            }
-            }
-        }
+            return rocsparse::csrmm_template_nnz_split(handle,
+                                                       trans_B,
+                                                       m,
+                                                       n,
+                                                       nnz,
+                                                       offsets_batch_stride_A,
+                                                       columns_values_batch_stride_A,
+                                                       alpha,
+                                                       descr,
+                                                       csr_val,
+                                                       csr_row_ptr,
+                                                       csr_col_ind,
+                                                       dense_B,
+                                                       ldb,
+                                                       batch_stride_B,
+                                                       order_B,
+                                                       beta,
+                                                       dense_C,
+                                                       ldc,
+                                                       batch_count_C,
+                                                       batch_stride_C,
+                                                       order_C,
+                                                       temp_buffer,
+                                                       force_conj_A,
+                                                       max_row_nnz);
         case rocsparse_csrmm_alg_merge_path:
-        {
-            switch(trans_A)
-            {
-            case rocsparse_operation_none:
-            {
-                RETURN_IF_ROCSPARSE_ERROR(
-                    rocsparse::csrmm_template_merge(handle,
-                                                    trans_A,
-                                                    trans_B,
-                                                    m,
-                                                    n,
-                                                    k,
-                                                    nnz,
-                                                    offsets_batch_stride_A,
-                                                    columns_values_batch_stride_A,
-                                                    alpha,
-                                                    descr,
-                                                    csr_val,
-                                                    csr_row_ptr,
-                                                    csr_col_ind,
-                                                    dense_B,
-                                                    ldb,
-                                                    batch_stride_B,
-                                                    order_B,
-                                                    beta,
-                                                    dense_C,
-                                                    ldc,
-                                                    batch_count_C,
-                                                    batch_stride_C,
-                                                    order_C,
-                                                    temp_buffer,
-                                                    force_conj_A));
-                return rocsparse_status_success;
-            }
-            case rocsparse_operation_transpose:
-            case rocsparse_operation_conjugate_transpose:
-            {
-                RETURN_IF_ROCSPARSE_ERROR(
-                    rocsparse::csrmm_template_row_split(handle,
-                                                        trans_A,
-                                                        trans_B,
-                                                        m,
-                                                        n,
-                                                        k,
-                                                        nnz,
-                                                        batch_count_A,
-                                                        offsets_batch_stride_A,
-                                                        columns_values_batch_stride_A,
-                                                        alpha,
-                                                        descr,
-                                                        csr_val,
-                                                        csr_row_ptr,
-                                                        csr_col_ind,
-                                                        dense_B,
-                                                        ldb,
-                                                        batch_count_B,
-                                                        batch_stride_B,
-                                                        order_B,
-                                                        beta,
-                                                        dense_C,
-                                                        ldc,
-                                                        batch_count_C,
-                                                        batch_stride_C,
-                                                        order_C,
-                                                        force_conj_A));
-                return rocsparse_status_success;
-            }
-            }
+            return rocsparse::csrmm_template_merge(handle,
+                                                   trans_A,
+                                                   trans_B,
+                                                   m,
+                                                   n,
+                                                   k,
+                                                   nnz,
+                                                   offsets_batch_stride_A,
+                                                   columns_values_batch_stride_A,
+                                                   alpha,
+                                                   descr,
+                                                   csr_val,
+                                                   csr_row_ptr,
+                                                   csr_col_ind,
+                                                   dense_B,
+                                                   ldb,
+                                                   batch_stride_B,
+                                                   order_B,
+                                                   beta,
+                                                   dense_C,
+                                                   ldc,
+                                                   batch_count_C,
+                                                   batch_stride_C,
+                                                   order_C,
+                                                   temp_buffer,
+                                                   force_conj_A);
         }
-        }
+        return rocsparse_status_invalid_value;
     }
+
     template <typename T, typename I, typename J, typename A, typename B, typename C>
     static rocsparse_status csrmm_core(rocsparse_handle          handle,
                                        rocsparse_operation       trans_A,
